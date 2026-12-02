@@ -5,7 +5,6 @@ import {
     GLib,
     Gio,
     GObject,
-    Meta,
     Shell,
     St,
 } from './dependencies/gi.js';
@@ -14,14 +13,12 @@ import {
     AppMenu,
     AppDisplay,
     Dash,
-    Layout,
     Main,
     OverviewControls,
     PopupMenu,
     SwitcherPopup,
     Workspace,
     WorkspacesView,
-    WorkspaceSwitcherPopup,
 } from './dependencies/shell/ui.js';
 
 import {
@@ -46,11 +43,16 @@ import {
     Utils,
 } from './imports.js';
 
-import {Extension} from './dependencies/shell/extensions/extension.js';
 import {animationsEnabled} from './animationSettings.js';
 import {AppBadgeCounts} from './appBadgeCounts.js';
 import {DockBlur} from './dockBlur.js';
+import {
+    KeyboardShortcuts,
+    WorkspaceIsolation,
+    WorkspaceScrollController,
+} from './dockExtras.js';
 import {DashSlideContainer} from './dockSlider.js';
+import {DockRevealTriggers} from './dockTriggers.js';
 import {
     DeferredTask,
     LifecycleState,
@@ -58,6 +60,7 @@ import {
     retryPendingRestorations,
     runCleanupTasks,
 } from './lifecycle.js';
+import {OverviewIntegration} from './overviewIntegration.js';
 import {
     UnsupportedShellError,
     formatUnsupportedShellMessage,
@@ -65,33 +68,18 @@ import {
     runShellCapabilityGate,
 } from './shellApi.js';
 
-// Use __ () and N__() for the extension gettext domain, and reuse
-// the shell domain with the default _() and N_()
-const {gettext: __} = Extension;
-
 const {signals: Signals} = imports;
 
-const STARTUP_ANIMATION_TIME = 500;
 const STARTUP_RESTORATION_RETRY_INTERVAL = 50;
 const STARTUP_RESTORATION_RETRY_ATTEMPTS = 5;
 
 export const State = Motion.DockMotionState;
 
-const scrollAction = Object.freeze({
-    DO_NOTHING: 0,
-    CYCLE_WINDOWS: 1,
-    SWITCH_WORKSPACE: 2,
-});
-
 const Labels = Object.freeze({
     INITIALIZE: Symbol('initialize'),
-    ISOLATION: Symbol('isolation'),
     LOCATIONS: Symbol('locations'),
-    MAIN_DASH: Symbol('main-dash'),
-    OLD_DASH_CHANGES: Symbol('old-dash-changes'),
     SETTINGS: Symbol('settings'),
     STARTUP_ANIMATION: Symbol('startup-animation'),
-    WORKSPACE_SWITCH_SCROLL: Symbol('workspace-switch-scroll'),
 });
 
 const DEFAULT_SHELL_API = Object.freeze({
@@ -157,19 +145,12 @@ const XDock = GObject.registerClass({
         this._intellihide = null;
         this._themeManager = null;
         this._blur = null;
-        this._workspaceSwitcherPopup = null;
+        this._triggers = null;
+        this._scrollController = null;
         this.dash = null;
         this._slider = null;
         this._motionController = null;
         this._box = null;
-        this._triggerTimeoutId = 0;
-        this._optionalScrollWorkspaceSwitchDeadTimeId = 0;
-        this._pressureBarrier = null;
-        this._barrier = null;
-        this._removeBarrierTimeoutId = 0;
-        this._dockDwellTracker = null;
-        this._dockDwellSignalId = 0;
-        this._dockDwellTimeoutId = 0;
 
         // Load settings
         const {settings} = DockManager;
@@ -178,13 +159,11 @@ const XDock = GObject.registerClass({
         // Temporary ignore hover events linked to autohide for whatever reason
         this._ignoreHover = false;
         this._oldIgnoreHover = null;
-        // This variables are linked to the settings regardles of autohide or intellihide
-        // being temporary disable. Get set by _updateVisibilityMode;
+        // Linked to settings regardless of autohide/intellihide temporary disable.
         this._autohideIsEnabled = null;
         this._intellihideIsEnabled = null;
 
-        // This variable marks if _disableUnredirect() is called
-        // to help restore the original state when intelihide is disabled.
+        // Tracks whether _disableUnredirect() is active for intellihide restore.
         this._unredirectDisabled = false;
 
         // Create intellihide object to monitor windows overlapping
@@ -196,20 +175,9 @@ const XDock = GObject.registerClass({
         // Put dock on the required monitor
         this._monitor = Main.layoutManager.monitors[this.monitorIndex];
 
-        // this store size and the position where the dash is shown;
-        // used by intellihide module to check window overlap.
+        // Stores the dock's shown screen bounds for intellihide and edge leave checks.
         this._staticBox = new Clutter.ActorBox();
-
-        // Initialize pressure barrier variables
-        this._canUsePressure = false;
-        this._pressureBarrier = null;
-        this._barrier = null;
-        this._removeBarrierTimeoutId = 0;
-
-        // Initialize dwelling system variables
-        this._dockDwelling = false;
-        this._dockDwellUserTime = 0;
-        this._dockDwellTimeoutId = 0;
+        this._triggers = new DockRevealTriggers(this);
 
         // Create a new dash object
         this.dash = new DockDash.DockDash(this.monitorIndex);
@@ -368,7 +336,8 @@ const XDock = GObject.registerClass({
         if (this.isMain)
             this._enableExtraFeatures();
         // Load optional features that need to be activated once per dock
-        this._optionalScrollWorkspaceSwitch();
+        this._scrollController = new WorkspaceScrollController(this);
+        this._scrollController.sync();
 
         // Add dash container actor and the container to the Chrome.
         this.set_child(this._slider);
@@ -426,6 +395,15 @@ const XDock = GObject.registerClass({
 
     get isHorizontal() {
         return this._isHorizontal;
+    }
+
+    // Compatibility getters for edge-dwell Shell tests.
+    get _dockDwellTimeoutId() {
+        return this._triggers?.dwellTimeoutId ?? 0;
+    }
+
+    get _dockDwellSignalId() {
+        return this._triggers?.dwellSignalId ?? 0;
     }
 
     /**
@@ -522,7 +500,11 @@ const XDock = GObject.registerClass({
             ['dash', () => this.dash?.destroy()],
             ['intellihide', () => this._intellihide?.destroy()],
             ['theme manager', () => this._themeManager?.destroy()],
-            ['workspace switcher popup', () => this._workspaceSwitcherPopup?.destroy()],
+            ['workspace switcher popup', () => {
+                const scroll = this._scrollController;
+                this._scrollController = null;
+                scroll?.destroy();
+            }],
             // The slider and box are constructed before they are parented.
             // Destroy them explicitly so a fault anywhere in that interval
             // cannot leak native actors or their direct signal handlers.
@@ -536,37 +518,12 @@ const XDock = GObject.registerClass({
                 this._slider = null;
                 slider?.destroy();
             }],
-            ['trigger timeout', () => {
-                if (this._triggerTimeoutId)
-                    GLib.source_remove(this._triggerTimeoutId);
-                delete this._triggerTimeoutId;
+            ['reveal triggers', () => {
+                const triggers = this._triggers;
+                this._triggers = null;
+                triggers?.destroy();
             }],
-            ['dock dwell', () => this._stopDockDwell()],
             ['unredirect state', () => this._restoreUnredirect?.()],
-            ['barrier timeout', () => {
-                if (this._removeBarrierTimeoutId > 0)
-                    GLib.source_remove(this._removeBarrierTimeoutId);
-                this._removeBarrierTimeoutId = 0;
-            }],
-            ['barrier detachment', () => {
-                if (this._barrier && this._pressureBarrier)
-                    this._pressureBarrier.removeBarrier(this._barrier);
-            }],
-            ['barrier', () => {
-                this._barrier?.destroy();
-                this._barrier = null;
-            }],
-            ['pressure barrier signals', () =>
-                this._pressureBarrier?.disconnectObject(this)],
-            ['pressure barrier', () => {
-                this._pressureBarrier?.destroy();
-                this._pressureBarrier = null;
-            }],
-            ['workspace switch timeout', () => {
-                if (this._optionalScrollWorkspaceSwitchDeadTimeId)
-                    GLib.source_remove(this._optionalScrollWorkspaceSwitchDeadTimeId);
-                delete this._optionalScrollWorkspaceSwitchDeadTimeId;
-            }],
         ], (error, operation) => logError(error, `Destroying dock ${operation}`));
 
         delete this._staticBox;
@@ -574,14 +531,11 @@ const XDock = GObject.registerClass({
     }
 
     _updateAutoHideBarriers() {
-        this._stopDockDwell();
+        this._triggers.updateAutoHideBarriers();
+    }
 
-        // Setup pressure barrier (GS38+ only)
-        this._updatePressureBarrier();
-        this._updateBarrier();
-
-        // setup dwelling system if pressure barriers are not available
-        this._setupDockDwellIfNeeded();
+    _updateBarrier() {
+        this._triggers.updateBarrier();
     }
 
     _bindSettingsChanges() {
@@ -590,7 +544,7 @@ const XDock = GObject.registerClass({
             settings,
             'changed::scroll-action',
             () => {
-                this._optionalScrollWorkspaceSwitch();
+                this._scrollController?.sync();
             },
         ], [
             settings,
@@ -733,10 +687,17 @@ const XDock = GObject.registerClass({
             () => this._updateAutoHideBarriers(),
         ], [
             settings,
+            'changed::show-delay',
+            () => {
+                this._triggers.updatePressureBarrier();
+                this._triggers.updateBarrier();
+            },
+        ], [
+            settings,
             'changed::pressure-threshold',
             () => {
-                this._updatePressureBarrier();
-                this._updateBarrier();
+                this._triggers.updatePressureBarrier();
+                this._triggers.updateBarrier();
             },
         ]);
     }
@@ -940,309 +901,15 @@ const XDock = GObject.registerClass({
 
         if (plan.targetProgress === Motion.DockMotionTarget.SHOWN) {
             this.dash.setMagnifyVisible(true);
-            // Remove barrier so that the mouse pointer is released and can
-            // reach monitors on the other side of the dock. The short delay
-            // gives users an opportunity to move from the edge onto the dock.
-            if (this._removeBarrierTimeoutId > 0) {
-                GLib.source_remove(this._removeBarrierTimeoutId);
-                this._removeBarrierTimeoutId = 0;
-            }
-            this._removeBarrierTimeoutId = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT, 100, this._removeBarrier.bind(this));
+            // Remove barrier after a short grace delay so the pointer can cross
+            // onto adjacent monitors once the dock is shown.
+            this._triggers.scheduleBarrierRemoval();
             return;
         }
 
-        // Remove queued barrier removal timeout if any.
-        if (this._removeBarrierTimeoutId > 0) {
-            GLib.source_remove(this._removeBarrierTimeoutId);
-            this._removeBarrierTimeoutId = 0;
-        }
-        this._updateBarrier();
+        this._triggers.cancelBarrierRemoval();
+        this._triggers.updateBarrier();
         this.dash.iconAnimator.pause();
-    }
-
-    /**
-     * Dwelling system based on the GNOME Shell 3.14 messageTray code.
-     */
-    _setupDockDwellIfNeeded() {
-        // If we don't have extended barrier features, then we need
-        // to support the old tray dwelling mechanism.
-        if (this._autohideIsEnabled &&
-            (!Utils.supportsExtendedBarriers() ||
-             !DockManager.settings.requirePressureToShow)) {
-            this._dockDwellTracker = global.backend.get_cursor_tracker();
-            this._dockDwellSignalId = this._dockDwellTracker.connect('position-invalidated', () => {
-                const [x, y] = global.get_pointer();
-                this._checkDockDwell(x, y);
-            });
-        }
-    }
-
-    _stopDockDwell() {
-        this._cancelDockDwell();
-        if (this._dockDwellSignalId)
-            this._dockDwellTracker.disconnect(this._dockDwellSignalId);
-        this._dockDwellSignalId = 0;
-        this._dockDwellTracker = null;
-        this._dockDwelling = false;
-        this._dockDwellUserTime = 0;
-    }
-
-    _checkDockDwell(x, y) {
-        const monitor = this._monitor;
-        const axis = this._isHorizontal ? y : x;
-        const start = this._isHorizontal ? monitor.y : monitor.x;
-        const length = this._isHorizontal ? monitor.height : monitor.width;
-        const trailing = this._position === St.Side.RIGHT || this._position === St.Side.BOTTOM;
-        let shouldDwell = false;
-        if (axis === (trailing ? start + length - 1 : start)) {
-            // Only query the work area at the relevant edge. Leave the active
-            // corners free and ignore edges belonging to other monitors.
-            const workArea = Main.layoutManager.getWorkAreaForMonitor(monitor.index);
-            const cross = this._isHorizontal ? x : y;
-            const crossStart = this._isHorizontal ? workArea.x : workArea.y;
-            const crossLength = this._isHorizontal ? workArea.width : workArea.height;
-            shouldDwell = cross > crossStart && cross < crossStart + crossLength;
-        }
-
-        if (shouldDwell) {
-            // We only set up dwell timeout when the user is not hovering over the dock
-            // already (!this._box.hover).
-            // The _dockDwelling variable is used so that we only try to
-            // fire off one dock dwell - if it fails (because, say, the user has the mouse down),
-            // we don't try again until the user moves the mouse up and down again.
-            if (!this._dockDwelling && !this._box.hover && (this._dockDwellTimeoutId === 0)) {
-                // Save the interaction timestamp so we can detect user input
-                const focusWindow = global.display.focus_window;
-                this._dockDwellUserTime = focusWindow ? focusWindow.user_time : 0;
-
-                this._dockDwellTimeoutId = GLib.timeout_add(
-                    GLib.PRIORITY_DEFAULT,
-                    DockManager.settings.showDelay * 1000,
-                    this._dockDwellTimeout.bind(this));
-                GLib.Source.set_name_by_id(this._dockDwellTimeoutId,
-                    '[xdock] this._dockDwellTimeout');
-            }
-            this._dockDwelling = true;
-        } else {
-            this._cancelDockDwell();
-            this._dockDwelling = false;
-        }
-    }
-
-    _cancelDockDwell() {
-        if (this._dockDwellTimeoutId !== 0) {
-            GLib.source_remove(this._dockDwellTimeoutId);
-            this._dockDwellTimeoutId = 0;
-        }
-    }
-
-    _dockDwellTimeout() {
-        this._dockDwellTimeoutId = 0;
-
-        if (!DockManager.settings.autohideInFullscreen &&
-            this._monitor.inFullscreen)
-            return GLib.SOURCE_REMOVE;
-
-        // We don't want to open the tray when a modal dialog
-        // is up, so we check the modal count for that. When we are in the
-        // overview we have to take the overview's modal push into account
-        if (Main.modalCount > (Main.overview.visible ? 1 : 0))
-            return GLib.SOURCE_REMOVE;
-
-        // If the user interacted with the focus window since we started the tray
-        // dwell (by clicking or typing), don't activate the message tray
-        const focusWindow = global.display.focus_window;
-        const currentUserTime = focusWindow ? focusWindow.user_time : 0;
-        if (currentUserTime !== this._dockDwellUserTime)
-            return GLib.SOURCE_REMOVE;
-
-        // Reuse the pressure version function, the logic is the same
-        this._onPressureSensed();
-        return GLib.SOURCE_REMOVE;
-    }
-
-    _updatePressureBarrier() {
-        const {settings} = DockManager;
-        this._canUsePressure = Utils.supportsExtendedBarriers();
-        const {pressureThreshold} = settings;
-
-        // Remove existing pressure barrier
-        if (this._pressureBarrier) {
-            this._pressureBarrier.disconnectObject(this);
-            this._pressureBarrier.destroy();
-            this._pressureBarrier = null;
-        }
-
-        if (this._barrier) {
-            this._barrier.destroy();
-            this._barrier = null;
-        }
-
-        // Create new pressure barrier based on pressure threshold setting
-        if (this._canUsePressure && this._autohideIsEnabled &&
-            DockManager.settings.requirePressureToShow) {
-            this._pressureBarrier = new Layout.PressureBarrier(
-                pressureThreshold, settings.showDelay * 1000,
-                Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW);
-            this._pressureBarrier.connectObject('trigger', () => {
-                if (!settings.autohideInFullscreen && this._monitor.inFullscreen)
-                    return;
-                this._onPressureSensed();
-            }, this);
-        }
-    }
-
-    /**
-     * handler for mouse pressure sensed
-     */
-    _onPressureSensed() {
-        if (Main.overview.visibleTarget)
-            return;
-
-        if (this._triggerTimeoutId)
-            GLib.source_remove(this._triggerTimeoutId);
-
-        // In case the mouse move away from the dock area before hovering it,
-        // in such case the leave event would never be triggered and the dock
-        // would stay visible forever. Stop polling once the dock itself is
-        // hovered, since Clutter leave events take over from there.
-        this._triggerTimeoutId =  GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
-            if (this._box.hover) {
-                this._triggerTimeoutId = 0;
-                return GLib.SOURCE_REMOVE;
-            }
-            const [x, y, mods_] = global.get_pointer();
-            let shouldHide = true;
-            switch (this._position) {
-            case St.Side.LEFT:
-                if (x <= this._staticBox.x2 &&
-                    x >= this._monitor.x &&
-                    y >= this._monitor.y &&
-                    y <= this._monitor.y + this._monitor.height)
-                    shouldHide = false;
-
-                break;
-            case St.Side.RIGHT:
-                if (x >= this._staticBox.x1 &&
-                    x <= this._monitor.x + this._monitor.width &&
-                    y >= this._monitor.y &&
-                    y <= this._monitor.y + this._monitor.height)
-                    shouldHide = false;
-
-                break;
-            case St.Side.TOP:
-                if (x >= this._monitor.x &&
-                    x <= this._monitor.x + this._monitor.width &&
-                    y <= this._staticBox.y2 &&
-                    y >= this._monitor.y)
-                    shouldHide = false;
-
-                break;
-            case St.Side.BOTTOM:
-                if (x >= this._monitor.x &&
-                    x <= this._monitor.x + this._monitor.width &&
-                    y >= this._staticBox.y1 &&
-                    y <= this._monitor.y + this._monitor.height)
-                    shouldHide = false;
-            }
-            if (shouldHide) {
-                this._triggerTimeoutId = 0;
-                this._hoverChanged();
-                return GLib.SOURCE_REMOVE;
-            } else {
-                return GLib.SOURCE_CONTINUE;
-            }
-        });
-
-        this._show();
-    }
-
-    /**
-     * Remove pressure barrier
-     */
-    _removeBarrier() {
-        if (this._barrier) {
-            if (this._pressureBarrier)
-                this._pressureBarrier.removeBarrier(this._barrier);
-            this._barrier.destroy();
-            this._barrier = null;
-        }
-        this._removeBarrierTimeoutId = 0;
-        return false;
-    }
-
-    /**
-     * Update pressure barrier size
-     */
-    _updateBarrier() {
-        // Remove existing barrier
-        this._removeBarrier();
-
-        // The barrier needs to be removed in fullscreen with autohide disabled
-        // otherwise the mouse can get trapped on monitor.
-        if (this._monitor.inFullscreen &&
-            !DockManager.settings.autohideInFullscreen)
-            return;
-
-        // Manually reset pressure barrier
-        // This is necessary because we remove the pressure barrier when it is
-        // triggered to show the dock.
-        // _reset()/_isTriggered are private Layout.PressureBarrier internals; guard
-        // them so a future Shell rename disables the reset instead of throwing.
-        if (this._pressureBarrier && typeof this._pressureBarrier._reset === 'function') {
-            this._pressureBarrier._reset();
-            this._pressureBarrier._isTriggered = false;
-        }
-
-        // Create new barrier
-        // The barrier extends to the whole workarea, minus 1 px to avoid
-        // conflicting with other active corners
-        // Note: dash in fixed position doesn't use pressure barrier.
-        if (this._canUsePressure && this._autohideIsEnabled &&
-            DockManager.settings.requirePressureToShow) {
-            let x1, x2, y1, y2, direction;
-            const workArea = Main.layoutManager.getWorkAreaForMonitor(
-                this._monitor.index);
-
-            if (this._position === St.Side.LEFT) {
-                x1 = this._monitor.x + 1;
-                x2 = x1;
-                y1 = workArea.y + 1;
-                y2 = workArea.y + workArea.height - 1;
-                direction = Meta.BarrierDirection.POSITIVE_X;
-            } else if (this._position === St.Side.RIGHT) {
-                x1 = this._monitor.x + this._monitor.width - 1;
-                x2 = x1;
-                y1 = workArea.y + 1;
-                y2 = workArea.y + workArea.height - 1;
-                direction = Meta.BarrierDirection.NEGATIVE_X;
-            } else if (this._position === St.Side.TOP) {
-                x1 = workArea.x + 1;
-                x2 = workArea.x + workArea.width - 1;
-                y1 = this._monitor.y;
-                y2 = y1;
-                direction = Meta.BarrierDirection.POSITIVE_Y;
-            } else if (this._position === St.Side.BOTTOM) {
-                x1 = workArea.x + 1;
-                x2 = workArea.x + workArea.width - 1;
-                y1 = this._monitor.y + this._monitor.height;
-                y2 = y1;
-                direction = Meta.BarrierDirection.NEGATIVE_Y;
-            }
-
-            if (this._pressureBarrier && this._dockState === State.HIDDEN) {
-                this._barrier = new Meta.Barrier({
-                    backend: global.backend,
-                    x1,
-                    x2,
-                    y1,
-                    y2,
-                    directions: direction,
-                });
-                this._pressureBarrier.addBarrier(this._barrier);
-            }
-        }
     }
 
     _resetPosition() {
@@ -1379,113 +1046,6 @@ const XDock = GObject.registerClass({
             {focusCallback: timestamp => this._onAccessibilityFocus(timestamp)});
     }
 
-    /**
-     * Switch workspace by scrolling over the dock
-     */
-    _optionalScrollWorkspaceSwitch() {
-        const isEnabled = () =>
-            DockManager.settings.scrollAction === scrollAction.SWITCH_WORKSPACE;
-
-        const enable = () => {
-            this._signalsHandler.removeWithLabel(Labels.WORKSPACE_SWITCH_SCROLL);
-
-            this._signalsHandler.addWithLabel(Labels.WORKSPACE_SWITCH_SCROLL,
-                this._box, 'scroll-event', (_, e) => onScrollEvent(e));
-        };
-
-        const disable = () => {
-            this._signalsHandler.removeWithLabel(Labels.WORKSPACE_SWITCH_SCROLL);
-
-            if (this._optionalScrollWorkspaceSwitchDeadTimeId) {
-                GLib.source_remove(this._optionalScrollWorkspaceSwitchDeadTimeId);
-                this._optionalScrollWorkspaceSwitchDeadTimeId = 0;
-            }
-        };
-
-        if (isEnabled())
-            enable();
-        else
-            disable();
-
-        // This was inspired to desktop-scroller@obsidien.github.com
-        const onScrollEvent = event => {
-            // When in overview change workspace only in windows view
-            if (Main.overview.visible)
-                return false;
-
-            const activeWs = global.workspace_manager.get_active_workspace();
-            let direction = null;
-
-            let prevDirection, nextDirection;
-            if (global.workspace_manager.layout_columns > global.workspace_manager.layout_rows) {
-                prevDirection = Meta.MotionDirection.UP;
-                nextDirection = Meta.MotionDirection.DOWN;
-            } else {
-                prevDirection = Meta.MotionDirection.LEFT;
-                nextDirection = Meta.MotionDirection.RIGHT;
-            }
-
-            switch (event.get_scroll_direction()) {
-            case Clutter.ScrollDirection.UP:
-                direction = prevDirection;
-                break;
-            case Clutter.ScrollDirection.DOWN:
-                direction = nextDirection;
-                break;
-            case Clutter.ScrollDirection.SMOOTH: {
-                const [dx_, dy] = event.get_scroll_delta();
-                if (dy < 0)
-                    direction = prevDirection;
-                else if (dy > 0)
-                    direction = nextDirection;
-            }
-                break;
-            }
-
-            if (direction) {
-                // Prevent scroll events from triggering too many workspace switches
-                // by adding a 250ms dead time between each scroll event.
-                // Useful on laptops when using a touch pad.
-
-                // During the deadtime do nothing
-                if (this._optionalScrollWorkspaceSwitchDeadTimeId) {
-                    return false;
-                } else {
-                    this._optionalScrollWorkspaceSwitchDeadTimeId = GLib.timeout_add(
-                        GLib.PRIORITY_DEFAULT, 250, () => {
-                            this._optionalScrollWorkspaceSwitchDeadTimeId = 0;
-                        });
-                }
-
-                const ws = activeWs.get_neighbor(direction);
-
-                if (!Main.wm._workspaceSwitcherPopup) {
-                    Main.wm._workspaceSwitcherPopup = new WorkspaceSwitcherPopup.WorkspaceSwitcherPopup();
-                    this._workspaceSwitcherPopup = Main.wm._workspaceSwitcherPopup;
-
-                    this._signalsHandler.add(Main.wm._workspaceSwitcherPopup, 'destroy', actor => {
-                        delete this._workspaceSwitcherPopup;
-                        if (Main.wm._workspaceSwitcherPopup === actor)
-                            delete Main.wm._workspaceSwitcherPopup;
-                    });
-                }
-                // Set the actor non reactive, so that it doesn't prevent the
-                // clicks events from reaching the dash actor.
-                Main.wm._workspaceSwitcherPopup.reactive = false;
-
-                Main.wm.actionMoveWorkspace(ws);
-
-                // Do not show workspaceSwitcher in overview
-                if (!Main.overview.visible)
-                    Main.wm._workspaceSwitcherPopup.display(ws.index());
-
-                return true;
-            } else {
-                return false;
-            }
-        };
-    }
-
     _activateApp(appIndex) {
         const children = this.dash._box.get_children().filter(actor => {
             return actor.child &&
@@ -1503,324 +1063,6 @@ const XDock = GObject.registerClass({
             apps[appIndex].activate(button);
     }
 });
-
-/*
- * Handle keyboard shortcuts
- */
-const NUM_HOTKEYS = 10;
-
-const KeyboardShortcuts = class XDockKeyboardShortcuts {
-    constructor() {
-        this._signalsHandler = null;
-        this._registeredKeybindings = new Set();
-        this._hotKeysEnabled = false;
-        this._shortcutIsSet = false;
-        this._lifecycle = new LifecycleState(
-            'keyboard shortcuts',
-            () => this._cleanup(),
-            (error, operation) => logError(error, `Destroying ${operation}`));
-    }
-
-    enable() {
-        this._lifecycle.enable(() => this._initialize());
-    }
-
-    _initialize() {
-        this._signalsHandler = new Utils.GlobalSignalsHandler();
-        if (DockManager.settings.hotKeys)
-            this._enableHotKeys();
-
-        this._signalsHandler.add([
-            DockManager.settings,
-            'changed::hot-keys',
-            () => {
-                if (DockManager.settings.hotKeys)
-                    this._enableHotKeys.bind(this)();
-                else
-                    this._disableHotKeys.bind(this)();
-            },
-        ]);
-
-        this._optionalNumberOverlay();
-    }
-
-    destroy() {
-        return this._lifecycle.destroy();
-    }
-
-    _cleanup() {
-        return runCleanupTasks([
-            ['number overlays', () => {
-                for (const dock of DockManager.getDefault()?._allDocks ?? []) {
-                    if (dock._numberOverlayTimeoutId)
-                        GLib.source_remove(dock._numberOverlayTimeoutId);
-                    delete dock._numberOverlayTimeoutId;
-                }
-            }],
-            ['keybindings', () => this._removeRegisteredKeybindings()],
-            ['shortcut signals', () => this._signalsHandler?.destroy()],
-        ], (error, operation) =>
-            logError(error, `Destroying keyboard shortcuts ${operation}`));
-    }
-
-    _addKeybinding(name, callback) {
-        // Record ownership before calling into Shell. If Shell throws after
-        // registering the binding, lifecycle rollback still knows to remove it.
-        this._registeredKeybindings.add(name);
-        Main.wm.addKeybinding(name, DockManager.settings,
-            Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
-            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
-            callback);
-    }
-
-    _removeRegisteredKeybindings(filter = () => true) {
-        return runCleanupTasks(
-            [...this._registeredKeybindings]
-                .filter(filter)
-                .map(name => [name, () => {
-                    Main.wm.removeKeybinding(name);
-                    this._registeredKeybindings.delete(name);
-                }]),
-            (error, name) => logError(error, `Removing keybinding ${name}`));
-    }
-
-    _enableHotKeys() {
-        if (this._hotKeysEnabled)
-            return;
-
-        // Setup keyboard bindings for dash elements
-        const keys = ['app-hotkey-', 'app-shift-hotkey-', 'app-ctrl-hotkey-'];
-        const {mainDock} = DockManager.getDefault();
-        keys.forEach(function (key) {
-            for (let i = 0; i < NUM_HOTKEYS; i++) {
-                const appNum = i;
-                this._addKeybinding(key + (i + 1),
-                    () => {
-                        mainDock._activateApp(appNum);
-                        this._showOverlay();
-                    });
-            }
-        }, this);
-
-        this._hotKeysEnabled = true;
-    }
-
-    _disableHotKeys() {
-        const errors = this._removeRegisteredKeybindings(name => name !== 'shortcut');
-        if (!this._hotKeysEnabled && errors.length === 0)
-            return;
-
-        if (errors.length)
-            throw errors[0].error;
-        this._hotKeysEnabled = false;
-    }
-
-    _optionalNumberOverlay() {
-        const {settings} = DockManager;
-        // Enable extra shortcut if either 'overlay' or 'show-dock' are true
-        if (settings.hotKeys &&
-           (settings.hotkeysOverlay || settings.hotkeysShowDock))
-            this._enableExtraShortcut();
-
-        this._signalsHandler.add([
-            settings,
-            'changed::hot-keys',
-            this._checkHotkeysOptions.bind(this),
-        ], [
-            settings,
-            'changed::hotkeys-overlay',
-            this._checkHotkeysOptions.bind(this),
-        ], [
-            settings,
-            'changed::hotkeys-show-dock',
-            this._checkHotkeysOptions.bind(this),
-        ]);
-    }
-
-    _checkHotkeysOptions() {
-        const {settings} = DockManager;
-
-        if (settings.hotKeys &&
-           (settings.hotkeysOverlay || settings.hotkeysShowDock))
-            this._enableExtraShortcut();
-        else
-            this._disableExtraShortcut();
-    }
-
-    _enableExtraShortcut() {
-        if (!this._shortcutIsSet) {
-            this._addKeybinding('shortcut', this._showOverlay.bind(this));
-            this._shortcutIsSet = true;
-        }
-    }
-
-    _disableExtraShortcut() {
-        if (!this._shortcutIsSet && !this._registeredKeybindings.has('shortcut'))
-            return;
-
-        const errors = this._removeRegisteredKeybindings(name => name === 'shortcut');
-        if (errors.length)
-            throw errors[0].error;
-        this._shortcutIsSet = false;
-    }
-
-    _showOverlay() {
-        for (const dock of DockManager.allDocks) {
-            if (DockManager.settings.hotkeysOverlay)
-                dock.dash.toggleNumberOverlay(true);
-
-            // Restart the counting if the shortcut is pressed again
-            if (dock._numberOverlayTimeoutId) {
-                GLib.source_remove(dock._numberOverlayTimeoutId);
-                dock._numberOverlayTimeoutId = 0;
-            }
-
-            // Hide the overlay/dock after the timeout
-            const timeout = DockManager.settings.shortcutTimeout * 1000;
-            dock._numberOverlayTimeoutId = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT, timeout, () => {
-                    dock._numberOverlayTimeoutId = 0;
-                    dock.dash.toggleNumberOverlay(false);
-                    // Hide the dock again if necessary
-                    dock._updateDashVisibility();
-                });
-
-            // Show the dock if it is hidden
-            if (DockManager.settings.hotkeysShowDock) {
-                const showDock = dock._intellihideIsEnabled || dock._autohideIsEnabled;
-                if (showDock)
-                    dock._show();
-            }
-        }
-    }
-};
-
-/**
- * Isolate overview to open new windows for inactive apps
- * Note: the future implementation is not fully contained here.
- * Some bits are around in other methods of other classes.
- * This class just take care of enabling/disabling the option.
- */
-const WorkspaceIsolation = class XDockWorkspaceIsolation {
-    constructor() {
-        this._signalsHandler = null;
-        this._injectionsHandler = null;
-        this._lifecycle = new LifecycleState(
-            'workspace isolation',
-            () => this._cleanup(),
-            (error, operation) => logError(error, `Destroying ${operation}`));
-    }
-
-    enable() {
-        this._lifecycle.enable(() => this._initialize());
-    }
-
-    _initialize() {
-        const {settings} = DockManager;
-
-        this._signalsHandler = new Utils.GlobalSignalsHandler();
-        this._injectionsHandler = new Utils.InjectionsHandler();
-
-        const updateAllDocks = () => {
-            DockManager.allDocks.forEach(dock => {
-                for (const icon of dock.dash.getAppIcons())
-                    icon._updateWindows();
-                dock.dash._queueRedisplay();
-            });
-            if (settings.isolateWorkspaces ||
-                settings.isolateMonitors)
-                this._enable();
-            else
-                this._disable();
-        };
-        this._signalsHandler.add(
-            [settings, 'changed::isolate-workspaces', updateAllDocks],
-            [settings, 'changed::workspace-agnostic-urgent-windows', updateAllDocks],
-            [settings, 'changed::isolate-monitors', updateAllDocks]
-        );
-
-        if (settings.isolateWorkspaces ||
-            settings.isolateMonitors)
-            this._enable();
-    }
-
-    _enable() {
-        // ensure I never double-register/inject
-        // although it should never happen
-        this._disable();
-
-        DockManager.allDocks.forEach(dock => {
-            global.display.connectObject('restacked',
-                () => dock.dash._queueRedisplay(), dock.dash);
-            global.display.connectObject('window-marked-urgent',
-                () => dock.dash._queueRedisplay(), dock.dash);
-            global.display.connectObject('window-demands-attention',
-                () => dock.dash._queueRedisplay(), dock.dash);
-            global.window_manager.connectObject('switch-workspace',
-                () => dock.dash._queueRedisplay(), dock.dash);
-
-            // This last signal is only needed for monitor isolation, as windows
-            // might migrate from one monitor to another without triggering 'restacked'
-            if (DockManager.settings.isolateMonitors) {
-                global.display.connectObject('window-entered-monitor',
-                    () => dock.dash._queueRedisplay(), dock.dash);
-            }
-        });
-
-        /**
-         * here this is the Shell.App
-         */
-        function IsolatedOverview() {
-            // These lines take care of Nautilus for icons on Desktop
-            const activeWorkspaceIndex =
-                global.workspaceManager.get_active_workspace_index();
-            const windows = this.get_windows().filter(w =>
-                !w.skipTaskbar && w.get_workspace().index() === activeWorkspaceIndex);
-
-            if (windows.length)
-                return Main.activateWindow(windows[0]);
-            return this.open_new_window(-1);
-        }
-
-        this._injectionsHandler.addWithLabel(Labels.ISOLATION,
-            Shell.App.prototype,
-            'activate',
-            IsolatedOverview);
-    }
-
-    _disable(bestEffort = false) {
-        const docks = [...DockManager.getDefault()?._allDocks ?? []];
-        const errors = runCleanupTasks([
-            ...docks.flatMap((dock, index) => [
-                [`dock ${index + 1} display signals`, () =>
-                    global.display.disconnectObject(dock.dash)],
-                [`dock ${index + 1} window-manager signals`, () =>
-                    global.window_manager.disconnectObject(dock.dash)],
-            ]),
-            ['activation injection', () =>
-                this._injectionsHandler?.removeWithLabel(Labels.ISOLATION)],
-        ], (error, operation) =>
-            logError(error, `Disabling workspace isolation ${operation}`));
-
-        if (!bestEffort && errors.length)
-            throw errors[0].error;
-        return errors;
-    }
-
-    destroy() {
-        return this._lifecycle.destroy();
-    }
-
-    _cleanup() {
-        return runCleanupTasks([
-            ['isolation state', () => this._disable(true)],
-            ['isolation settings signals', () => this._signalsHandler?.destroy()],
-            ['isolation injections', () => this._injectionsHandler?.destroy()],
-        ], (error, operation) =>
-            logError(error, `Destroying workspace isolation ${operation}`));
-    }
-};
-
 
 export class DockManager {
     constructor(extension, {
@@ -1852,7 +1094,7 @@ export class DockManager {
         this._shellApi = shellApi;
         this._capabilityProbe = capabilityProbe;
         this._onFailClosed = onFailClosed;
-        this._mainDashPrepared = false;
+        this._overviewIntegration = null;
         this._allDocks = [];
         this._extension = extension;
         this._startupOverviewOverride = new RestorableValue(
@@ -1883,7 +1125,6 @@ export class DockManager {
     _initialize() {
         this._signalsHandler = new Utils.GlobalSignalsHandler(this);
         this._methodInjections = new Utils.InjectionsHandler(this);
-        this._vfuncInjections = new Utils.VFuncInjectionsHandler(this);
         this._propertyInjections = new Utils.PropertyInjectionsHandler(this);
         this._settings = this._extension.getSettings(
             'org.gnome.shell.extensions.xdock');
@@ -1895,6 +1136,7 @@ export class DockManager {
         this._desktopIconsUsableArea =
             new DesktopIconsIntegration.DesktopIconsUsableAreaClass(this._extension);
         this._oldDash = Main.overview.isDummy ? null : Main.overview.dash;
+        this._overviewIntegration = new OverviewIntegration(this);
         this._discreteGpuAvailable = AppDisplay.discreteGpuAvailable;
         this._appSpread = new AppSpread.AppSpread();
         this._notificationsMonitor = new NotificationsMonitor.NotificationsMonitor();
@@ -2410,386 +1652,8 @@ export class DockManager {
         return dock;
     }
 
-    _prepareStartupAnimation() {
-        DockManager.allDocks.forEach(dock => {
-            const {dash} = dock;
-
-            dock.opacity = 255;
-            dash.set({
-                opacity: 0,
-                translation_x: 0,
-                translation_y: 0,
-            });
-        });
-    }
-
-    _runStartupAnimation() {
-        DockManager.allDocks.forEach(dock => {
-            const {dash} = dock;
-
-            switch (dock.position) {
-            case St.Side.LEFT:
-                dash.translation_x = -dash.width;
-                break;
-            case St.Side.RIGHT:
-                dash.translation_x = dash.width;
-                break;
-            case St.Side.BOTTOM:
-                dash.translation_y = dash.height;
-                break;
-            case St.Side.TOP:
-                dash.translation_y = -dash.height;
-                break;
-            }
-
-            dash.ease({
-                opacity: 255,
-                translation_x: 0,
-                translation_y: 0,
-                duration: STARTUP_ANIMATION_TIME,
-                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-            });
-        });
-    }
-
     _prepareMainDash() {
-        // Set this before the first mutation so constructor rollback can repair
-        // even a partially prepared overview.
-        this._mainDashPrepared = true;
-
-        // Ensure Main.overview.dash is set to our dash in dummy mode
-        // while just use the default getter otherwise.
-        // The getter must be dynamic and not set only when we've a dummy
-        // overview because the mode can change dynamically.
-        this._propertyInjections.removeWithLabel(Labels.MAIN_DASH);
-        const defaultDashGetter = Object.getOwnPropertyDescriptor(
-            Main.overview.constructor.prototype, 'dash').get;
-        this._propertyInjections.addWithLabel(Labels.MAIN_DASH, Main.overview, 'dash', {
-            get: () => Main.overview.isDummy
-                ? this.mainDock.dash : defaultDashGetter.call(Main.overview),
-        });
-
-        if (Main.overview.isDummy)
-            return;
-
-        // Hide usual Dash
-        this._oldDash.hide();
-
-        // Also set dash width to 1, so it's almost not taken into account by code
-        // calculating the reserved space in the overview. The reason to keep it at 1 is
-        // to allow its visibility change to trigger an allocation of the appGrid which
-        // in turn is triggering the appsIcon spring animation, required when no other
-        // actors has this effect, i.e in horizontal mode and without the workspaceThumbnails
-        // 1 static workspace only)
-        this._oldDash.set_height(1);
-
-        this._signalsHandler.addWithLabel(Labels.OLD_DASH_CHANGES, [
-            this._oldDash,
-            'notify::visible',
-            () => this._oldDash.hide(),
-        ], [
-            this._oldDash,
-            'notify::height',
-            () => this._oldDash.set_height(1),
-        ]);
-
-        // Pretend I'm the dash: meant to make app grid swarm animation come from
-        // the right position of the appShowButton.
-        this.overviewControls.dash = this.mainDock.dash;
-        this.searchController._showAppsButton = this.mainDock.dash.showAppsButton;
-
-        // We also need to ignore max-size changes
-        this._methodInjections.addWithLabel(Labels.MAIN_DASH, this._oldDash,
-            'setMaxSize', () => {});
-        this._methodInjections.addWithLabel(Labels.MAIN_DASH, this._oldDash,
-            'allocate', () => {});
-        // And to return the preferred height depending on the state
-        this._methodInjections.addWithLabel(Labels.MAIN_DASH, this._oldDash,
-            'get_preferred_height', (_originalMethod, ...args) => {
-                if (this.mainDock.get_stage() && this.mainDock.isHorizontal &&
-                    !this.settings.dockFixed)
-                    return this.mainDock.get_preferred_height(...args);
-                return [0, 0];
-            });
-
-        // FIXME: https://gitlab.gnome.org/GNOME/gnome-shell/-/merge_requests/2890
-        // const { ControlsManagerLayout } = OverviewControls;
-        const ControlsManagerLayout = this.overviewControls.layout_manager.constructor;
-
-        const maybeAdjustBoxSize = (state, box, spacing) => {
-            // ensure that an undefined value will be converted into a valid one
-            spacing = spacing ?? 0;
-
-            if (state === OverviewControls.ControlsState.WINDOW_PICKER) {
-                const searchBox = this.overviewControls._searchEntry.get_allocation_box();
-                const {shouldShow: wsThumbnails} = this.overviewControls._thumbnailsBox;
-
-                if (!wsThumbnails) {
-                    box.y1 += spacing;
-                    box.y2 -= spacing;
-                }
-
-                box.y2 -= searchBox.get_height() + 2 * spacing;
-            }
-
-            return box;
-        };
-
-        const maybeAdjustBoxToDock = (state, box, spacing) => {
-            maybeAdjustBoxSize(state, box, spacing);
-
-            if (!this.mainDock.get_stage() || this.mainDock.isHorizontal ||
-                this.settings.dockFixed)
-                return box;
-
-            const [, preferredWidth] = this.mainDock.get_preferred_width(
-                box.get_height());
-
-            if (this.mainDock.position === St.Side.LEFT)
-                box.x1 += preferredWidth;
-            else if (this.mainDock.position === St.Side.RIGHT)
-                box.x2 -= preferredWidth;
-
-            return box;
-        };
-
-        this._vfuncInjections.addWithLabel(Labels.MAIN_DASH, ControlsManagerLayout.prototype,
-            'allocate', function (container) {
-                /* eslint-disable no-invalid-this */
-                const oldPostAllocation = this._runPostAllocation;
-                this._runPostAllocation = () => {};
-                try {
-                    const monitor = Main.layoutManager.findMonitorForActor(container);
-                    const workArea = Main.layoutManager.getWorkAreaForMonitor(monitor.index);
-                    const startX = workArea.x - monitor.x;
-                    const startY = workArea.y - monitor.y;
-                    const workAreaBox = new Clutter.ActorBox();
-                    workAreaBox.set_origin(startX, startY);
-                    workAreaBox.set_size(workArea.width, workArea.height);
-
-                    // GNOME 46 changes "spacing" to "_spacing".
-                    const spacing = this.spacing ?? this._spacing;
-
-                    maybeAdjustBoxToDock(undefined, workAreaBox, spacing);
-                    const oldStartY = workAreaBox.y1;
-
-                    const propertyInjections = new Utils.PropertyInjectionsHandler();
-                    try {
-                        propertyInjections.add(
-                            Main.layoutManager.panelBox, 'height', {value: startY});
-
-                        if (Main.layoutManager.panelBox.y === Main.layoutManager.primaryMonitor.y)
-                            workAreaBox.y1 -= oldStartY;
-
-                        this.vfunc_allocate(container, workAreaBox);
-                    } finally {
-                        propertyInjections.destroy();
-                    }
-                    workAreaBox.y1 = oldStartY;
-
-                    const adjustActorHorizontalAllocation = actor => {
-                        if (!actor.visible || !workAreaBox.x1)
-                            return;
-
-                        const contentBox = actor.get_allocation_box();
-                        contentBox.set_size(workAreaBox.get_width(), contentBox.get_height());
-                        contentBox.set_origin(workAreaBox.x1, contentBox.y1);
-                        actor.allocate(contentBox);
-                    };
-
-                    [this._searchEntry, this._workspacesThumbnails,
-                        this._searchController].forEach(
-                        actor => adjustActorHorizontalAllocation(actor));
-                } finally {
-                    this._runPostAllocation = oldPostAllocation;
-                }
-                this._runPostAllocation();
-                /* eslint-enable no-invalid-this */
-            });
-
-        /**
-         * This can be removed or bypassed when GNOME/gnome-shell!1892 will be merged
-         *
-         * @param originalFunction
-         * @param state
-         * @param workAreaBox
-         * @param {...any} args
-         */
-        function workspaceBoxOriginFixer(originalFunction, state, workAreaBox, ...args) {
-            /* eslint-disable no-invalid-this */
-            const workspaceBox = originalFunction.call(this, state, workAreaBox, ...args);
-            workspaceBox.set_origin(workAreaBox.x1, workspaceBox.y1);
-            return workspaceBox;
-            /* eslint-enable no-invalid-this */
-        }
-
-        this._methodInjections.addWithLabel(Labels.MAIN_DASH, [
-            ControlsManagerLayout.prototype,
-            '_computeWorkspacesBoxForState',
-            function (originalFunction, state, ...args) {
-                /* eslint-disable no-invalid-this */
-                if (state === OverviewControls.ControlsState.HIDDEN)
-                    return originalFunction.call(this, state, ...args);
-
-                const box = workspaceBoxOriginFixer.call(this, originalFunction, state, ...args);
-                // GNOME 46 changes "spacing" to "_spacing".
-                const spacing = this.spacing ?? this._spacing;
-                const dock = DockManager.getDefault().getDockByMonitor(Main.layoutManager.primaryIndex);
-                if (!dock)
-                    return box;
-                else
-                    return maybeAdjustBoxSize(state, box, spacing);
-                /* eslint-enable no-invalid-this */
-            },
-        ], [
-            WorkspacesView.SecondaryMonitorDisplay.prototype,
-            '_getWorkspacesBoxForState',
-            function (originalFunction, state, ...args) {
-                /* eslint-disable no-invalid-this */
-                if (state === OverviewControls.ControlsState.HIDDEN)
-                    return originalFunction.call(this, state, ...args);
-
-                const box = workspaceBoxOriginFixer.call(this, originalFunction, state, ...args);
-                const dock = DockManager.getDefault().getDockByMonitor(this._monitorIndex);
-                if (!dock)
-                    return box;
-                if (state === OverviewControls.ControlsState.WINDOW_PICKER &&
-                    dock.position === St.Side.BOTTOM) {
-                    const [, preferredHeight] = dock.get_preferred_height(box.get_width());
-                    box.y2 -= preferredHeight;
-                }
-                return box;
-                /* eslint-enable no-invalid-this */
-            },
-        ], [
-            ControlsManagerLayout.prototype,
-            '_getAppDisplayBoxForState',
-            function (originalFunction, ...args) {
-                /* eslint-disable no-invalid-this */
-                return workspaceBoxOriginFixer.call(this, originalFunction, ...args);
-                /* eslint-enable no-invalid-this */
-            },
-        ], [
-            // Sadly CtrlAltTabPopup is not exported, so we cannot just patch it.
-            SwitcherPopup.SwitcherPopup.prototype,
-            '_finish',
-            function (originalFunction, ...args) {
-                /* eslint-disable no-invalid-this */
-                if (this.constructor.name === 'CtrlAltTabPopup') {
-                    const dockManager = DockManager.getDefault();
-                    if (!dockManager || dockManager._inCtrlAltTabSwitcher)
-                        return;
-
-                    dockManager._inCtrlAltTabSwitcher = true;
-                    try {
-                        this.constructor.prototype._finish.call(this, ...args);
-                    } finally {
-                        delete dockManager._inCtrlAltTabSwitcher;
-                    }
-                }
-                originalFunction.call(this, ...args);
-                /* eslint-enable no-invalid-this */
-            },
-        ]);
-
-        this._vfuncInjections.addWithLabel(Labels.MAIN_DASH, Workspace.WorkspaceBackground.prototype,
-            'allocate', function (box) {
-                /* eslint-disable no-invalid-this */
-                this.vfunc_allocate(box);
-
-                // This code has been submitted upstream via GNOME/gnome-shell!1892
-                // so can be removed when that gets merged (or bypassed on newer shell
-                // versions).
-                const monitor = Main.layoutManager.monitors[this._monitorIndex];
-                const [contentWidth, contentHeight] = this._bin.get_content_box().get_size();
-                const [mX1, mX2] = [monitor.x, monitor.x + monitor.width];
-                const [mY1, mY2] = [monitor.y, monitor.y + monitor.height];
-                const [wX1, wX2] = [this._workarea.x, this._workarea.x + this._workarea.width];
-                const [wY1, wY2] = [this._workarea.y, this._workarea.y + this._workarea.height];
-                const xScale = contentWidth / this._workarea.width;
-                const yScale = contentHeight / this._workarea.height;
-                const leftOffset = wX1 - mX1;
-                const topOffset = wY1 - mY1;
-                const rightOffset = mX2 - wX2;
-                const bottomOffset = mY2 - wY2;
-
-                const contentBox = new Clutter.ActorBox();
-                contentBox.set_origin(-leftOffset * xScale, -topOffset * yScale);
-                contentBox.set_size(
-                    contentWidth + (leftOffset + rightOffset) * xScale,
-                    contentHeight + (topOffset + bottomOffset) * yScale);
-
-                this._backgroundGroup.allocate(contentBox);
-                /* eslint-enable no-invalid-this */
-            });
-
-        // Reduce the space that the workspaces can use in secondary monitors
-        this._methodInjections.addWithLabel(Labels.MAIN_DASH, WorkspacesView.WorkspacesView.prototype,
-            '_getFirstFitAllWorkspaceBox', function (originalFunction, ...args) {
-                /* eslint-disable no-invalid-this */
-                const box = originalFunction.call(this, ...args);
-                if (DockManager.settings.dockFixed ||
-                    this._monitorIndex === Main.layoutManager.primaryIndex)
-                    return box;
-
-                const dock = DockManager.getDefault().getDockByMonitor(this._monitorIndex);
-                if (!dock)
-                    return box;
-
-                if (dock.isHorizontal) {
-                    const [, preferredHeight] = dock.get_preferred_height(box.get_width());
-                    box.y2 -= preferredHeight;
-                    if (dock.position === St.Side.TOP)
-                        box.set_origin(box.x1, box.y1 + preferredHeight);
-                } else {
-                    const [, preferredWidth] = dock.get_preferred_width(box.get_height());
-                    box.x2 -= preferredWidth / 2;
-                    if (dock.position === St.Side.LEFT)
-                        box.set_origin(box.x1 + preferredWidth, box.y1);
-                }
-                return box;
-                /* eslint-enable no-invalid-this */
-            });
-
-        if (Main.layoutManager._startingUp) {
-            // A settings toggle can rebuild the docks before startup completes.
-            // Own exactly one startup callback across all such rebuilds.
-            this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
-            this._prepareStartupAnimation();
-
-            // Convince LayoutManager to use the legacy startup animation:
-            // Reset overview controls state to HIDDEN, as skipping the startup
-            // overview leaves it stuck at WINDOW_PICKER
-            if (this._settings.disableOverviewOnStartup) {
-                try {
-                    // RestorableValue captures the pre-extension value once;
-                    // repeated pre-startup dock rebuilds only reapply false.
-                    this._startupOverviewOverride.setTemporary(false);
-                    Main.overview._overview.controls._stateAdjustment.value =
-                        OverviewControls.ControlsState.HIDDEN;
-                } catch (error) {
-                    this._runCleanupTasks([
-                        ['startup overview state', () => this._restoreStartupOverview()],
-                    ]);
-                    throw error;
-                }
-            } else {
-                this._restoreStartupOverview();
-            }
-
-            this._signalsHandler.addWithLabel(Labels.STARTUP_ANIMATION,
-                Main.layoutManager, 'startup-complete', () => {
-                    this._runCleanupTasks([
-                        ['startup animation signal', () =>
-                            this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION)],
-                        ['startup overview state', () => this._restoreStartupOverview()],
-                        ['startup animation', () => this._runStartupAnimation()],
-                    ]);
-                });
-        } else {
-            this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
-            this._restoreStartupOverview();
-        }
+        this._overviewIntegration.prepareMainDash(this._oldDash);
     }
 
     _restoreStartupOverview() {
@@ -2822,47 +1686,7 @@ export class DockManager {
     }
 
     _restoreDash(bestEffort = false) {
-        if (!this._mainDashPrepared)
-            return [];
-
-        this._mainDashPrepared = false;
-        const oldDash = this._oldDash;
-
-        const errors = this._runCleanupTasks([
-            ['old Dash signals', () =>
-                this._signalsHandler?.removeWithLabel(Labels.OLD_DASH_CHANGES)],
-            ['main Dash method injections', () =>
-                this._methodInjections?.removeWithLabel(Labels.MAIN_DASH)],
-            ['main Dash vfunc injections', () =>
-                this._vfuncInjections?.removeWithLabel(Labels.MAIN_DASH)],
-            ['main Dash property injections', () =>
-                this._propertyInjections?.removeWithLabel(Labels.MAIN_DASH)],
-            ['overview layout Dash', () => {
-                if (oldDash)
-                    this.overviewControls.layout_manager._dash = oldDash;
-            }],
-            ['overview controls Dash', () => {
-                if (oldDash)
-                    this.overviewControls.dash = oldDash;
-            }],
-            ['search controller applications button', () => {
-                if (oldDash)
-                    this.searchController._showAppsButton = oldDash.showAppsButton;
-            }],
-            ['stock Dash visibility', () => oldDash?.show()],
-            ['stock Dash height', () => oldDash?.set_height(-1)],
-            // Force recalculation of the stock Dash icon size.
-            ['stock Dash maximum height', () => {
-                if (oldDash)
-                    oldDash._maxHeight = -1;
-            }],
-        ]);
-
-        if (!bestEffort && errors.length) {
-            this._mainDashPrepared = true;
-            throw errors[0].error;
-        }
-        return errors;
+        return this._overviewIntegration?.restoreDash(bestEffort) ?? [];
     }
 
     get overviewControls() {
@@ -2920,18 +1744,7 @@ export class DockManager {
     }
 
     _overrideAppMenus() {
-        this._methodInjections.add(AppMenu.AppMenu.prototype,
-            '_updateFavoriteItem', function (originalFunction, ...args) {
-                /* eslint-disable no-invalid-this */
-                originalFunction.call(this, ...args);
-                if (!this._toggleFavoriteItem.visible)
-                    return;
-
-                const {id} = this._app;
-                this._toggleFavoriteItem.label.text = this._appFavorites.isFavorite(id)
-                    ? _('Unpin') : __('Pin to Dock');
-                /* eslint-enable no-invalid-this */
-            });
+        this._overviewIntegration.overrideAppMenus();
     }
 
     destroy() {
@@ -2946,7 +1759,7 @@ export class DockManager {
                 ['pending dock recreation', () => this._toggleTask?.deactivate()],
                 ['startup overview state', () => this._restoreStartupOverview()],
                 ['destroy signal', () => this.emit('destroy')],
-                ['stock Dash restoration', () => this._restoreDash(true)],
+                ['overview integration', () => this._overviewIntegration?.destroy()],
                 ['dock deletion', () => this._deleteDocks(true)],
                 ['recently clicked app state', () => AppIcons.resetRecentlyClickedApp()],
                 ['dominant color cache', () => AppIconIndicators.clearDominantColorCache()],
@@ -2963,7 +1776,6 @@ export class DockManager {
                 ['desktop icons integration', () => this._desktopIconsUsableArea?.destroy()],
                 ['global signal handler', () => this._signalsHandler?.destroy()],
                 ['method injection handler', () => this._methodInjections?.destroy()],
-                ['vfunc injection handler', () => this._vfuncInjections?.destroy()],
                 ['property injection handler', () => this._propertyInjections?.destroy()],
             ]));
             return errors;
@@ -3018,7 +1830,7 @@ export class DockManager {
             this._desktopIconsUsableArea = null;
             this._signalsHandler = null;
             this._methodInjections = null;
-            this._vfuncInjections = null;
+            this._overviewIntegration = null;
             this._propertyInjections = null;
             this._extension = null;
             this._destroying = false;
