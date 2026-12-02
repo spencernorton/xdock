@@ -1,3 +1,16 @@
+gnome-shell-extension-xdock (2.7.0) resolute; urgency=medium
+
+  * Replace the Dash-based dock strip with a new strip engine: spring-driven
+    magnification and motion, GPU-drawn running indicators, and fewer layout
+    passes per frame.
+  * Fix icon spacing and magnification after dragging an app from the
+    Applications launcher onto the dock.
+  * Prepare the Applications launcher in the background after login so its
+    first open is fast.
+  * Recommend gnome-rounded-blur 2.2.0 or newer.
+
+ -- Norvi <apt@globalentry.systems>  Tue, 01 Dec 2026 19:00:00 -0700
+
 gnome-shell-extension-xdock (2.6.0) resolute; urgency=medium
 
   * Add opt-in live pill glass finish (dock-glass-mode = 'live') with

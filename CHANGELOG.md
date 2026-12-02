@@ -4,6 +4,8 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+## 2.7.0 — 2026-12-01
+
 - Replace GNOME Shell's `Dash.Dash` prototype delegation, `St.BoxLayout` strip, and `DragPlaceholderItem` actors in `dash.js` with a self-contained `DockStripLayout` (`Clutter.LayoutManager`) backed by pure ESM core modules (`stripSprings.js`, `stripLayout.js`, `stripStore.js`) featuring analytical critically-damped springs, a virtual drag-insertion gap with atomic drop handoff, and a pluggable `SlotProvider` registry.
 - Replace CPU-rasterized Cairo running-indicator and progress-bar canvases with pure-GPU Cogl SDF shaders (`appIconIndicators.js`, `indicatorLayout.js`) supporting symmetric fade-in/fade-out, zero focus-switch repaints for non-Metro styles, and deduplicated async dominant-color extraction.
 - Modernize tactile icon motion (`iconMotion.js`, `appIcons.js`, `iconDropAnimation.js`): critically-damped hover/press springs, ballistic gravity launch bounce with volume-preserving landing squash and smooth re-click impulse, orientation/DPI-aware drop arcs with race-free drop handoff, refined popup motion on dock icon/show-apps/window-preview menus, lazy number overlays, coalesced per-frame `updateIconGeometry()`, trimmed floating-clone ancestor listeners, deduplicated hover-label positioning, and a clean native GNOME 50/51 `DockShowAppsIcon` with zero `AppDisplay.AppIcon` prototype borrows.
