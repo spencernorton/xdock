@@ -965,13 +965,23 @@ export const DockDash = GObject.registerClass({
         }
         if (!startedDropAnim) {
             this._dropAppId = id;
-            laters.add(Meta.LaterType.BEFORE_REDRAW, () => {
+            // Without animations the favorites redisplay runs a frame after
+            // the move above.
+            // Closing the gap before it adds the icon would shrink the strip
+            // for a frame, so wait until reconcileSlots() takes the gap over.
+            let framesLeft = 10;
+            const finish = () => {
+                if (this._store.dropGapIndex >= 0 && framesLeft-- > 0) {
+                    laters.add(Meta.LaterType.BEFORE_REDRAW, finish);
+                    return GLib.SOURCE_REMOVE;
+                }
                 this._dropAppId = null;
                 this._store.finishLanding();
                 if (this._store.holds.size === 0 && this._magnifyCursorTracker)
                     this._sampleMagnifyPointerNow();
                 return GLib.SOURCE_REMOVE;
-            });
+            };
+            laters.add(Meta.LaterType.BEFORE_REDRAW, finish);
         }
 
         if (fromLauncher)
@@ -1690,6 +1700,9 @@ export const DockDash = GObject.registerClass({
                 height: targetHeight,
                 duration: DASH_ANIMATION_TIME,
                 mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+                // Slots are sized from cached measurements; take the final size.
+                onStopped: i === iconChildren.length - 1
+                    ? () => this._refreshSlotRestSizes() : undefined,
             });
         }
 
@@ -1754,11 +1767,13 @@ export const DockDash = GObject.registerClass({
                 AppIcons.getInterestingWindows(app.get_windows(), monitorIndex).length);
         }
 
-        // Preserve existing running-app order across redisplays.
+        // Preserve existing running-app order across redisplays. A slot still
+        // fading out is included: reconcileSlots() revives it, so its app must
+        // keep the same icon or the old one is stranded in the strip.
         const existingById = new Map();
         const oldApps = [];
         for (const slot of this._store.slots) {
-            if (slot.removing || slot.kind === SlotKind.SEPARATOR)
+            if (slot.kind === SlotKind.SEPARATOR)
                 continue;
             const app = slot.meta?.app;
             const actor = slot.meta?.actor;

@@ -1273,8 +1273,8 @@ function finishExtraction(appId, pixBuf) {
             rowstride: pixBuf.get_rowstride(),
         });
     }
-    if (palette)
-        storePalette(appId, palette);
+    // A failure is cached too: an indicator asks again on every paint.
+    storePalette(appId, palette);
     if (!callbacks)
         return;
     for (const cb of callbacks) {

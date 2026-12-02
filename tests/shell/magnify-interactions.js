@@ -543,6 +543,76 @@ export async function run() {
         };
         move(100, 100);
         await wait(500);
+
+        // Without animations the drop is instant: the app must take over its
+        // gap in the frame the gap closes, never a frame later.
+        {
+            const animationSettings = St.Settings.get();
+            const animationProperty = Object.getOwnPropertyDescriptor(animationSettings, 'enable_animations');
+            let paintId = 0;
+            try {
+                Object.defineProperty(animationSettings, 'enable_animations', {get: () => false, configurable: true});
+                check(launcher.open(dash.showAppsButton), 'launcher must open for the reduced-motion drop');
+                await wait(250);
+                launcher._entry.set_text('Popup Test 09');
+                await wait(200);
+                const instantBtn = launcher._visibleButtons[0];
+                const instantSlot = `app:${instantBtn.app.get_id()}`;
+                const [ix, iy] = center(instantBtn);
+                move(ix, iy);
+                await wait(60);
+                pressed = true;
+                button(Clutter.ButtonState.PRESSED);
+                await wait(60);
+                move(ix - 30, iy + 30);
+                await wait(120);
+                const [gx, gy] = center(dash.getAppIcons()[2]);
+                move(gx, gy);
+                await wait(200);
+                check(dash._store.dropGapIndex >= 0, 'an instant drag must open a gap');
+                let emptyFrames = 0;
+                paintId = global.stage.connect('after-paint', () => {
+                    if (dash._store.dropGapIndex < 0 &&
+                        !dash._store.slots.some(slot => slot.id === instantSlot))
+                        emptyFrames++;
+                });
+                button(Clutter.ButtonState.RELEASED);
+                pressed = false;
+                await wait(400);
+                check(dash._store.slots.some(slot => slot.id === instantSlot),
+                    'an instant drop must pin the app');
+                check(emptyFrames === 0,
+                    `an instant drop closed its gap ${emptyFrames} frame(s) before the icon arrived`);
+                result.instantDrop = 'pass';
+            } finally {
+                if (paintId)
+                    global.stage.disconnect(paintId);
+                if (animationProperty)
+                    Object.defineProperty(animationSettings, 'enable_animations', animationProperty);
+                else
+                    delete animationSettings.enable_animations;
+            }
+            move(100, 100);
+            await wait(500);
+        }
+
+        // An app unpinned and pinned again while its icon is still fading out
+        // must get that icon back, not a second one beside a stranded copy.
+        const revivedId = 'xdock-popup-test-05.desktop';
+        const copies = () => dash._box.get_children()
+            .filter(child => child.child?.app?.get_id() === revivedId).length;
+        const fading = () => dash._store.slots.some(slot => slot.removing);
+        global.settings.set_strv('favorite-apps',
+            global.settings.get_strv('favorite-apps').filter(id => id !== revivedId));
+        for (let i = 0; i < 40 && !fading(); i++)
+            // eslint-disable-next-line no-await-in-loop -- poll for the fade to start
+            await wait(10);
+        check(fading(), 'an unpinned icon must fade out');
+        global.settings.set_strv('favorite-apps',
+            [...global.settings.get_strv('favorite-apps'), revivedId]);
+        await wait(800);
+        check(copies() === 1, `reviving a fading icon must reuse it, found ${copies()} copies`);
+        result.revivedSlot = 'pass';
         global.settings.set_strv('favorite-apps', [
             'xdock-popup-test-00.desktop', 'xdock-popup-test-01.desktop',
             'xdock-popup-test-02.desktop', 'xdock-popup-test-03.desktop',
