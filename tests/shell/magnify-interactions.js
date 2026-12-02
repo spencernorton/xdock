@@ -457,13 +457,98 @@ export async function run() {
             'the dragged favorite must survive the drop');
         result.dragWithMagnify = 'pass';
 
+        // Re-entering the dock while a cancelled drag's placeholder is still
+        // shrinking must wait for the placeholder to leave instead of baking
+        // its gap into the magnification snapshot.
+        move(px, py);
+        await wait(500);
+        check(launcher.open(dash.showAppsButton), 'launcher must open for placeholder cancel test');
+        await wait(250);
+        launcher._entry.set_text('Popup Test 11');
+        await wait(200);
+        const dupBtn = launcher._visibleButtons[0];
+        const [dupX, dupY] = center(dupBtn);
+        move(dupX, dupY);
+        await wait(60);
+        pressed = true;
+        button(Clutter.ButtonState.PRESSED);
+        await wait(60);
+        move(dupX - 30, dupY + 30);
+        await wait(120);
+        const [cancelTargetX, cancelTargetY] = center(dash.getAppIcons()[4]);
+        move(cancelTargetX, cancelTargetY);
+        await wait(220);
+        check(!!dash._dragPlaceholder, 'drag from launcher over magnifying dock must open a placeholder');
+        move(cancelTargetX, cancelTargetY - 120);
+        await wait(40);
+        button(Clutter.ButtonState.RELEASED);
+        pressed = false;
+        await wait(30);
+        move(cancelTargetX, cancelTargetY);
+        await wait(500);
+        const liveAfterCancel = dash.getAppIcons();
+        const maxCancelTx = Math.max(...liveAfterCancel.map(icon =>
+            Math.abs(icon.get_parent().translation_x)));
+        check(maxCancelTx <= 3,
+            `re-entering during placeholder shrink must not bake ghost spacing: maxTx=${maxCancelTx}`);
+        check(Math.abs(dash._magnifyRest.total - restWidth) <= 3,
+            `re-entering during placeholder shrink must snapshot resting width: ${dash._magnifyRest.total} vs ${restWidth}`);
+        result.placeholderCancelWithMagnify = {maxTx: Math.round(maxCancelTx * 100) / 100};
+
         // Leaving settles everything back, and a settled dock stops drawing.
         move(100, 100);
         await wait(800);
-        check(icons.every(icon => binScale(icon) === 1),
+        check(dash.getAppIcons().every(icon => binScale(icon) === 1),
             'icons must settle back to rest after the pointer leaves');
         check(Math.abs(dash._box.get_transformed_size()[0] - restWidth) <= 2,
             'the row must return to its resting width');
+
+        // Dropping a new app from the launcher onto a magnifying dock must
+        // pin cleanly and resume magnification with uniform post-drop spacing.
+        move(px, py);
+        await wait(500);
+        check(launcher.open(dash.showAppsButton), 'launcher must open for new-app drop test');
+        await wait(250);
+        launcher._entry.set_text('Popup Test 10');
+        await wait(200);
+        const newBtn = launcher._visibleButtons[0];
+        const newAppId = newBtn.app.get_id();
+        const [newX, newY] = center(newBtn);
+        move(newX, newY);
+        await wait(60);
+        pressed = true;
+        button(Clutter.ButtonState.PRESSED);
+        await wait(60);
+        move(newX - 30, newY + 30);
+        await wait(120);
+        const [landX, landY] = center(dash.getAppIcons()[2]);
+        move(landX, landY);
+        await wait(200);
+        button(Clutter.ButtonState.RELEASED);
+        pressed = false;
+        await wait(650);
+        check(global.settings.get_strv('favorite-apps').includes(newAppId),
+            'new app dropped from launcher onto magnifying dock must be pinned');
+        const liveAfterDrop = dash.getAppIcons();
+        const maxDropTx = Math.max(...liveAfterDrop.map(icon =>
+            Math.abs(icon.get_parent().translation_x)));
+        const peakAfterDrop = Math.max(...liveAfterDrop.map(binScale));
+        check(peakAfterDrop > 1.45,
+            `magnification must resume after launcher drop, got peak=${peakAfterDrop}`);
+        check(maxDropTx <= 3,
+            `launcher drop must keep continuous spacing without ghost gaps: maxTx=${maxDropTx}`);
+        result.launcherDropWithMagnify = {
+            peak: Math.round(peakAfterDrop * 100) / 100,
+            maxTx: Math.round(maxDropTx * 100) / 100,
+        };
+        move(100, 100);
+        await wait(500);
+        global.settings.set_strv('favorite-apps', [
+            'xdock-popup-test-00.desktop', 'xdock-popup-test-01.desktop',
+            'xdock-popup-test-02.desktop', 'xdock-popup-test-03.desktop',
+            'xdock-popup-test-04.desktop', 'xdock-popup-test-05.desktop',
+        ]);
+        await wait(500);
         // A drag leaves a trailing relayout or two behind it, so allow a
         // few seconds to drain, then require a FULL quiet second: that is
         // the settled state whose absence would mean magnification (or
@@ -497,12 +582,13 @@ export async function run() {
         await wait(300);
         check(!dash._magnifyCursorTracker, 'disabling magnification must disconnect the cursor');
         checkResolution(1);
-        const [hx, hy] = center(icons[1]);
+        const hoverTarget = dash.getAppIcons()[1];
+        const [hx, hy] = center(hoverTarget);
         move(hx, hy);
         await wait(500);
-        check(icons[1].icon._iconBin.scale_x > 1 && icons[1].icon._iconBin.scale_x < 1.2,
-            `plain hover must resume after magnification, got ${icons[1].icon._iconBin.scale_x}`);
-        result.hoverAfterDisable = icons[1].icon._iconBin.scale_x;
+        check(hoverTarget.icon._iconBin.scale_x > 1 && hoverTarget.icon._iconBin.scale_x < 1.2,
+            `plain hover must resume after magnification, got ${hoverTarget.icon._iconBin.scale_x}`);
+        result.hoverAfterDisable = hoverTarget.icon._iconBin.scale_x;
         return result;
     } finally {
         if (pressed)

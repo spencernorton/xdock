@@ -418,9 +418,9 @@ export const DockDash = GObject.registerClass({
         this._magnifyReleases = new Map();
         const rebaseMagnifyForIcon = (_box, child) => {
             // Redisplay temporarily removes the separator even when every
-            // icon stays put. Only icon membership changes invalidate an
-            // active snapshot.
-            if (child.setMagnifyScale)
+            // icon stays put. Ignore that transient toggle, but rebase on
+            // icon and drag-placeholder membership changes.
+            if (child.setMagnifyScale || child !== this._separator)
                 this._rebaseMagnify();
         };
         this._box.connectObject('child-added', rebaseMagnifyForIcon,
@@ -494,13 +494,17 @@ export const DockDash = GObject.registerClass({
     }
 
     _onItemDragCancelled(...args) {
-        this._magnifyFreezes.delete('drag');
-        return Dash.Dash.prototype._onItemDragCancelled?.call(this, ...args);
+        const placeholder = this._dragPlaceholder;
+        const ret = Dash.Dash.prototype._onItemDragCancelled?.call(this, ...args);
+        this.releaseMagnify('drag', placeholder ? [placeholder] : []);
+        return ret;
     }
 
     _onItemDragEnd(...args) {
-        this._magnifyFreezes.delete('drag');
-        return Dash.Dash.prototype._onItemDragEnd?.call(this, ...args);
+        const placeholder = this._dragPlaceholder;
+        const ret = Dash.Dash.prototype._onItemDragEnd?.call(this, ...args);
+        this.releaseMagnify('drag', placeholder ? [placeholder] : []);
+        return ret;
     }
 
     _endItemDrag(...args) {
@@ -755,7 +759,30 @@ export const DockDash = GObject.registerClass({
             return;
         this._magnifyStageX = NaN;
         this._magnifyStageY = NaN;
+        if (this._magnifyInfluence === 0 && this._hasMagnifyTransitionBlocker()) {
+            this._magnifyRest = null;
+            if (!this._magnifyLayoutId)
+                this._resumeMagnifyAfterLayout();
+            return;
+        }
         this._magnifyOnPointer();
+    }
+
+    _hasMagnifyTransitionBlocker() {
+        return Boolean(this._dragPlaceholder) ||
+            this._animatingPlaceholdersCount > 0 ||
+            (this._showAppsIcon.visible &&
+                Boolean(this._showAppsIcon.get_transition('scale-x') ||
+                    this._showAppsIcon.get_transition('scale-y'))) ||
+            this._box.get_children().some(child => child.visible &&
+                (child.animatingOut ||
+                 Boolean(child.get_transition('scale-x') || child.get_transition('scale-y'))));
+    }
+
+    _hasMagnifyLayoutBlocker() {
+        return !this._box.has_allocation() ||
+            this._hasMagnifyTransitionBlocker() ||
+            this._box.get_children().some(child => child.visible && !child.has_allocation());
     }
 
     _rebaseMagnify() {
@@ -788,13 +815,7 @@ export const DockDash = GObject.registerClass({
         // The box can keep the same allocation when a child changes. Wait
         // for layout and sample the pointer even if it hasn't moved.
         this._magnifyLayoutId = global.stage.connect('after-paint', () => {
-            if (!this._box.has_allocation() ||
-                (this._showAppsIcon.visible &&
-                    (this._showAppsIcon.get_transition('scale-x') ||
-                     this._showAppsIcon.get_transition('scale-y'))) ||
-                this._box.get_children().some(child => child.visible && child.setMagnifyScale &&
-                    (!child.has_allocation() || child.animatingOut ||
-                     child.get_transition('scale-x') || child.get_transition('scale-y'))))
+            if (this._hasMagnifyLayoutBlocker())
                 return;
             this._cancelMagnifyLayout();
             this._magnifyOnPointer();
@@ -822,6 +843,11 @@ export const DockDash = GObject.registerClass({
             return;
 
         if (this._magnifyInfluence === 0 && !this._magnifyTimeline?.is_playing()) {
+            if (this._hasMagnifyTransitionBlocker()) {
+                this._magnifyRest = null;
+                this._resumeMagnifyAfterLayout();
+                return;
+            }
             this._magnifyRest ??= this._captureMagnifyRest();
             if (!this._magnifyRest ||
                 this._magnifyLimit - this._magnifyRest.outside <= this._magnifyRest.total ||
@@ -958,6 +984,8 @@ export const DockDash = GObject.registerClass({
     }
 
     _captureMagnifyRest() {
+        if (this._hasMagnifyTransitionBlocker())
+            return null;
         const items = this._box.get_children().filter(c => c.setMagnifyScale && c.visible);
         if (!items.length || !this._box.get_stage())
             return null;
@@ -966,6 +994,8 @@ export const DockDash = GObject.registerClass({
         const sizes = boxes.map(box => {
             return this._isHorizontal ? box.get_width() : box.get_height();
         });
+        if (sizes.some(size => !(size > 0)))
+            return null;
         const contentStart = Math.min(...boxes.map(box => this._isHorizontal ? box.x1 : box.y1));
         const contentEnd = Math.max(...boxes.map(box => this._isHorizontal ? box.x2 : box.y2));
         const total = contentEnd - contentStart;
@@ -1577,6 +1607,10 @@ export const DockDash = GObject.registerClass({
             this._separator.destroy();
             this._separator = null;
         }
+        const newSeparatorPos = this._separator
+            ? this._box.get_children().indexOf(this._separator) : -1;
+        if (newSeparatorPos !== oldSeparatorPos)
+            this._rebaseMagnify();
 
         this._adjustIconSize();
 
