@@ -1525,6 +1525,8 @@ export class DockManager {
                 this._allDocks.forEach(dock => this._syncShowAppsButtonMode(dock));
                 if (this._settings.showAppsAction !== 1 /* launcher */)
                     this._appLauncher.close();
+                else
+                    this._prewarmLauncher();
             },
         ]);
 
@@ -1609,6 +1611,7 @@ export class DockManager {
         this._workspaceIsolation.enable();
         this._keyboardShortcuts = new KeyboardShortcuts();
         this._keyboardShortcuts.enable();
+        this._prewarmLauncher();
 
         this.emit('docks-ready');
     }
@@ -1706,6 +1709,11 @@ export class DockManager {
     _syncShowAppsButtonMode(dock) {
         const launcher = this.settings.showAppsAction === 1;
         dock.dash.showAppsButton.toggle_mode = !launcher;
+    }
+
+    _prewarmLauncher() {
+        if (this.settings.showAppsAction === 1 /* launcher */)
+            this._appLauncher?.schedulePrewarm(() => this.mainDock?.dash.showAppsButton);
     }
 
     _onShowAppsButtonClicked(button) {

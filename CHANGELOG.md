@@ -12,6 +12,7 @@ All notable changes to XDock are documented here.
 - Decompose `docking.js` (3,189 -> 1,844 LOC) into focused `dockTriggers.js` (event-driven post-trigger leave tracking with zero 250 ms polling and live `show-delay` updates), `overviewIntegration.js` (zero per-frame property-injection allocation during overview layout), and `dockExtras.js`.
 - Fix the drag-and-drop spacing and magnification glitch when dragging or cancelling an app from the Applications launcher onto a magnifying dock, with native Shell regression coverage.
 - Skip redundant `Main.layoutManager._queueUpdateRegions()` strut recomputation during transient dock magnification and dock slides.
+- Prepare the Applications launcher in the background a few seconds after login, so its first open is as fast as a reopen.
 
 ## 2.6.0 — 2026-11-28
 
