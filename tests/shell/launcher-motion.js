@@ -113,6 +113,25 @@ export async function run() {
         global.force_animations = true;
         pointer.notify_absolute_motion(GLib.get_monotonic_time(), 100, 100);
 
+        // Switching to the launcher prepares it in the background, so the
+        // first open reuses that menu instead of building one.
+        const {PREWARM_DELAY} = await import(`file://${extension.path}/appLauncher.js`);
+        const action = settings.get_enum('show-apps-action');
+        launcher.close({animate: false});
+        launcher._destroyMenu();
+        settings.set_enum('show-apps-action', 0);
+        settings.set_enum('show-apps-action', 1);
+        await wait(PREWARM_DELAY + 800);
+        const warmMenu = launcher._menu;
+        check(warmMenu && !launcher.isOpen && !warmMenu.actor.visible &&
+            warmMenu.actor.opacity === 255 && !launcher._prewarmActor,
+        'the launcher must be prepared hidden, with its opacity restored');
+        check(launcher.open(manager.mainDock.dash.showAppsButton) && launcher._menu === warmMenu,
+            'the first open must reuse the prepared launcher');
+        launcher.close({animate: false});
+        settings.set_enum('show-apps-action', action);
+        result.prewarm = 'pass';
+
         for (const side of [St.Side.BOTTOM, St.Side.TOP, St.Side.LEFT, St.Side.RIGHT]) {
             launcher.close({animate: false});
             settings.set_enum('dock-position', side);

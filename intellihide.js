@@ -29,9 +29,7 @@ const IntellihideMode = Object.freeze({
     ALWAYS_ON_TOP: 3,
 });
 
-// List of windows type taken into account. Order is important (keep the original
-// enum order).
-const handledWindowTypes = [
+const HANDLED_WINDOW_TYPES = new Set([
     Meta.WindowType.NORMAL,
     Meta.WindowType.DOCK,
     Meta.WindowType.DIALOG,
@@ -41,10 +39,10 @@ const handledWindowTypes = [
     Meta.WindowType.UTILITY,
     Meta.WindowType.SPLASHSCREEN,
     Meta.WindowType.DROPDOWN_MENU,
-];
+]);
 
 // List of applications, ignore windows of these applications in considering intellihide
-const ignoreApps = ['com.rastersoft.ding', 'com.desktop.ding'];
+const IGNORE_APPS = new Set(['com.rastersoft.ding', 'com.desktop.ding']);
 
 // Reports changes in window overlap with the dock's target box.
 export class Intellihide {
@@ -79,6 +77,17 @@ export class Intellihide {
             global.display,
             'window-created',
             this._windowCreated.bind(this),
+        ], [
+            // Catch late-attached window actors whose compositor private was not
+            // yet available at window-created time.
+            global.window_group,
+            'child-added',
+            (_group, child) => {
+                if (child instanceof Meta.WindowActor) {
+                    this._addWindowSignals(child);
+                    this._checkOverlap();
+                }
+            },
         ], [
             global.display,
             'restacked',
@@ -218,11 +227,15 @@ export class Intellihide {
                 const topApp = this._tracker.get_window_app(topWindow);
                 // If there isn't a focused app, use that of the window on top
                 const focusApp = this._tracker.focus_app || topApp;
+                const currentWorkspace = global.workspace_manager.get_active_workspace_index();
+                const {intellihideMode} = Docking.DockManager.settings;
+                const focusWindow = global.display.get_focus_window();
 
                 for (const wa of windows) {
                     const win = wa.get_meta_window();
 
-                    if (win && this._intellihideFilterInteresting(win, focusApp, topApp)) {
+                    if (win && this._intellihideFilterInteresting(
+                        win, focusApp, topApp, currentWorkspace, intellihideMode, focusWindow)) {
                         const rect = win.get_frame_rect();
 
                         const test = (rect.x < this._targetBox.x2) &&
@@ -248,13 +261,15 @@ export class Intellihide {
     // Filter interesting windows to be considered for intellihide.
     // Consider all windows visible on the current workspace.
     // Optionally skip windows of other applications
-    _intellihideFilterInteresting(metaWin, focusApp, topApp) {
-        const currentWorkspace = global.workspace_manager.get_active_workspace_index();
+    _intellihideFilterInteresting(
+        metaWin, focusApp, topApp, currentWorkspace, intellihideMode, focusWindow) {
         const workspace = metaWin.get_workspace();
+        if (!workspace)
+            return false;
         const workspaceIndex = workspace.index();
 
-        // Depending on the intellihide mode, exclude non-relevent windows
-        switch (Docking.DockManager.settings.intellihideMode) {
+        // Depending on the intellihide mode, exclude non-relevant windows
+        switch (intellihideMode) {
         case IntellihideMode.ALL_WINDOWS:
             // Do nothing
             break;
@@ -268,10 +283,9 @@ export class Intellihide {
                     return true;
 
                 const currentApp = this._tracker.get_window_app(metaWin);
-                const focusWindow = global.display.get_focus_window();
 
                 // Consider half maximized windows side by side
-                // and windows which are alwayson top
+                // and windows which are always-on-top
                 if (currentApp !== focusApp && currentApp !== topApp &&
                     !((focusWindow && focusWindow.maximized_vertically &&
                        !focusWindow.maximized_horizontally) &&
@@ -290,18 +304,12 @@ export class Intellihide {
 
         case IntellihideMode.ALWAYS_ON_TOP:
             // Always on top, except for fullscreen windows
-            if (focusApp) {
-                const {focusWindow} = global.display;
-                if (!focusWindow?.fullscreen)
-                    return false;
-            }
+            if (focusApp && !focusWindow?.fullscreen)
+                return false;
             break;
         }
 
-        if (workspaceIndex === currentWorkspace && metaWin.showing_on_its_workspace())
-            return true;
-        else
-            return false;
+        return workspaceIndex === currentWorkspace && metaWin.showing_on_its_workspace();
     }
 
     // Filter windows by type
@@ -315,7 +323,7 @@ export class Intellihide {
         // The DING extension desktop window needs to be excluded
         // so we match its window by application id and window property.
         const wmApp = metaWindow.get_gtk_application_id();
-        if (ignoreApps.includes(wmApp) && metaWindow.is_skip_taskbar())
+        if (IGNORE_APPS.has(wmApp) && metaWindow.is_skip_taskbar())
             return false;
 
         // The DropDownTerminal extension uses the POPUP_MENU window type hint
@@ -323,15 +331,7 @@ export class Intellihide {
         if (metaWindow.get_wm_class() === 'DropDownTerminalWindow')
             return true;
 
-        const wtype = metaWindow.get_window_type();
-        for (let i = 0; i < handledWindowTypes.length; i++) {
-            const hwtype = handledWindowTypes[i];
-            if (hwtype === wtype)
-                return true;
-            else if (hwtype > wtype)
-                return false;
-        }
-        return false;
+        return HANDLED_WINDOW_TYPES.has(metaWindow.get_window_type());
     }
 }
 

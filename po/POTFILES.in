@@ -1,5 +1,6 @@
 prefs.js
 docking.js
+overviewIntegration.js
 appIcons.js
 appIconsDecorator.js
 appLauncher.js

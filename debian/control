@@ -13,7 +13,7 @@ Depends:
  ${misc:Depends},
  gnome-shell (>= 50~),
  gnome-shell (<< 52~)
-Recommends: gnome-rounded-blur
+Recommends: gnome-rounded-blur (>= 2.2.0~)
 Description: GNOME Shell extension: the NorviOS dock and app launcher
  A dock for GNOME Shell, based on Dash to Dock: pinned and running apps at
  the edge of the screen, window previews, intelligent autohide and

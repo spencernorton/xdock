@@ -26,6 +26,8 @@ import {
     Utils,
 } from './imports.js';
 
+import {refinePopupMotion} from './popupMenuMotion.js';
+
 const PREVIEW_MAX_WIDTH = 250;
 const PREVIEW_MAX_HEIGHT = 150;
 
@@ -66,7 +68,8 @@ export class WindowPreviewMenu extends PopupMenu.PopupMenu {
         });
         this._destroyId = this._source.connect('destroy', this.destroy.bind(this));
 
-        Utils.addActor(Main.uiGroup, this.actor);
+        Main.uiGroup.add_child(this.actor);
+        refinePopupMotion(this);
 
         this.connect('destroy', this._onDestroy.bind(this));
     }
@@ -116,7 +119,7 @@ class WindowPreviewList extends PopupMenu.PopupMenuSection {
         this.box.orientation = this.isHorizontal
             ? Clutter.Orientation.HORIZONTAL : Clutter.Orientation.VERTICAL;
         this.box.set_name('xdockWindowList');
-        Utils.addActor(this.actor, this.box);
+        this.actor.set_child(this.box);
         this.actor._delegate = this;
 
         this._shownInitially = false;
@@ -151,19 +154,10 @@ class WindowPreviewList extends PopupMenu.PopupMenuSection {
         if (event.is_pointer_emulated())
             return Clutter.EVENT_STOP;
 
-        let adjustment, delta;
-
-        // Direct [hv]adjustment accessors were added in GNOME 46; get_[hv]scroll_bar()
-        // was removed there. Keep the old accessor as a GNOME 45 fallback.
-        if (this.isHorizontal) {
-            adjustment = this.actor.get_hadjustment
-                ? this.actor.get_hadjustment()
-                : this.actor.get_hscroll_bar().get_adjustment();
-        } else {
-            adjustment = this.actor.get_vadjustment
-                ? this.actor.get_vadjustment()
-                : this.actor.get_vscroll_bar().get_adjustment();
-        }
+        const adjustment = this.isHorizontal
+            ? this.actor.get_hadjustment()
+            : this.actor.get_vadjustment();
+        let delta = 0;
 
         const increment = adjustment.step_increment;
 
@@ -286,10 +280,6 @@ class WindowPreviewList extends PopupMenu.PopupMenuSection {
         for (let i = 0; i < addedItems.length; i++)
             addedItems[i].item.show(animate);
 
-        // Workaround for https://bugzilla.gnome.org/show_bug.cgi?id=692744
-        // Without it, StBoxLayout may use a stale size cache
-        this.box.queue_relayout();
-
         if (newWin.length < 1)
             PopupMenuUtils.close(this._getTopMenu());
 
@@ -327,12 +317,6 @@ class WindowPreviewList extends PopupMenu.PopupMenuSection {
             const topMaxHeight = topThemeNode.get_max_height();
             return topMaxHeight >= 0 && topNaturalHeight >= topMaxHeight;
         }
-    }
-
-    isAnimatingOut() {
-        return this.actor.get_children().reduce((result, actor) => {
-            return result || actor.animatingOut;
-        }, false);
     }
 }
 
@@ -373,7 +357,7 @@ class WindowPreviewMenuItem extends PopupMenu.PopupBaseMenuItem {
                 ? Clutter.ActorAlign.START : Clutter.ActorAlign.END,
             y_align: Clutter.ActorAlign.START,
         });
-        Utils.addActor(this.closeButton, new St.Icon({icon_name: 'window-close-symbolic'}));
+        this.closeButton.set_child(new St.Icon({icon_name: 'window-close-symbolic'}));
         this.closeButton.connect('clicked', () => this._closeWindow());
 
         const overlayGroup = new Clutter.Actor({
@@ -401,13 +385,8 @@ class WindowPreviewMenuItem extends PopupMenu.PopupBaseMenuItem {
             x_expand: true,
         });
 
-        if (box.add) {
-            box.add(overlayGroup);
-            box.add(labelBin);
-        } else {
-            box.add_child(overlayGroup);
-            box.add_child(labelBin);
-        }
+        box.add_child(overlayGroup);
+        box.add_child(labelBin);
         this._box = box;
         this.add_child(box);
 
@@ -522,12 +501,11 @@ class WindowPreviewMenuItem extends PopupMenu.PopupBaseMenuItem {
     _closeWindow() {
         this._workspace = this._window.get_workspace();
 
-        // This mechanism is copied from the workspace.js upstream code
-        // It forces window activation if the windows don't get closed,
-        // for instance because asking user confirmation, by monitoring the opening of
-        // such additional confirmation window
-        this._windowAddedId = this._workspace.connect('window-added',
-            this._onWindowAdded.bind(this));
+        // Force window activation if closing spawns a confirmation dialog.
+        if (this._workspace) {
+            this._windowAddedId = this._workspace.connect('window-added',
+                this._onWindowAdded.bind(this));
+        }
 
         this.deleteAllWindows();
     }
@@ -588,14 +566,6 @@ class WindowPreviewMenuItem extends PopupMenu.PopupBaseMenuItem {
         return super.vfunc_leave_event(crossingEvent);
     }
 
-    _idleToggleCloseButton() {
-        this._idleToggleCloseId = 0;
-
-        this._hideCloseButton();
-
-        return GLib.SOURCE_REMOVE;
-    }
-
     _showCloseButton() {
         if (this._windowCanClose()) {
             this.closeButton.show();
@@ -622,18 +592,22 @@ class WindowPreviewMenuItem extends PopupMenu.PopupBaseMenuItem {
     }
 
     show(animate) {
-        const fullWidth = this.get_width();
+        this.remove_all_transitions();
+        if (!animate) {
+            this.set_width(-1);
+            this.opacity = 255;
+            return;
+        }
 
+        const fullWidth = this.get_width();
         this.opacity = 0;
         this.set_width(0);
-
-        const time = animate ? PREVIEW_ANIMATION_DURATION : 0;
-        this.remove_all_transitions();
         this.ease({
             opacity: 255,
             width: fullWidth,
-            duration: time,
+            duration: PREVIEW_ANIMATION_DURATION,
             mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+            onComplete: () => this.set_width(-1),
         });
     }
 

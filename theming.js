@@ -3,7 +3,6 @@
 import {
     Clutter,
     Cogl,
-    GObject,
     Meta,
     St,
 } from './dependencies/gi.js';
@@ -75,11 +74,13 @@ export class ThemeManager {
         // dock actor's destroy signal below.
         this._signalsHandler = new Utils.GlobalSignalsHandler();
         this._shellSettings = St.Settings.get();
+        this._rtl = Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
+        this._lastBackgroundStyle = undefined;
         this._bindSettingsChanges();
 
         // initialize colors with generic values
-        this._customizedBackground = {red: 0, green: 0, blue: 0, alpha: 0};
-        this._customizedBorder = {red: 0, green: 0, blue: 0, alpha: 0};
+        this._customizedBackground = 'rgba(0,0,0,0)';
+        this._customizedBorder = 'rgba(0,0,0,0)';
         this._transparency = new Transparency(this._actor);
 
         this._signalsHandler.add([
@@ -95,7 +96,10 @@ export class ThemeManager {
 
         this._signalsHandler.addWithLabel(Labels.THEME_CHANGED,
             St.ThemeContext.get_for_stage(global.stage), 'changed',
-            () => this.updateCustomTheme());
+            () => {
+                this._transparency.invalidateThemeCache();
+                this.updateCustomTheme();
+            });
         this._signalsHandler.addWithLabel(Labels.THEME_CHANGED,
             this._shellSettings, 'notify::high-contrast',
             () => this.updateCustomTheme());
@@ -154,102 +158,82 @@ export class ThemeManager {
         this._actor.remove_style_pseudo_class('overview');
     }
 
-    _updateDashOpacity() {
-        const newAlpha = Docking.DockManager.settings.backgroundOpacity;
+    _setBackgroundStyle(style) {
+        if (style === this._lastBackgroundStyle)
+            return;
+        this._lastBackgroundStyle = style;
+        this._dash._background.set_style(style);
+    }
 
-        const [backgroundColor, borderColor] = this._getDefaultColors();
+    _readBaseThemeMetrics() {
+        // Measure theme defaults without inline overrides at most once per
+        // updateCustomTheme() pass. Clearing inline style only when one is
+        // currently set avoids redundant CSS re-resolution.
+        if (this._dash._background.get_style() !== null) {
+            this._dash._background.set_style(null);
+            this._lastBackgroundStyle = null;
+        }
 
+        const themeNode = this._dash._background.get_theme_node();
+        const backgroundColor = themeNode.get_background_color();
+
+        // Inside border-color (opposite the dock edge).
+        const position = Utils.getPosition();
+        const oppositeSide = (position + 2) % 4;
+        const innerBorderColor = themeNode.get_border_color(oppositeSide);
+        const topBorderColor = themeNode.get_border_color(St.Side.TOP);
+        const topBorderWidth = themeNode.get_border_width(St.Side.TOP);
+
+        return {backgroundColor, innerBorderColor, topBorderColor, topBorderWidth};
+    }
+
+    _computeCustomizedColors(backgroundColor, innerBorderColor) {
         if (!backgroundColor)
             return;
 
-        // Get the background and border alphas. We check the background alpha
-        // for a minimum of .001 to prevent division by 0 errors
-        const backgroundAlpha = Math.max(Math.round(backgroundColor.alpha / 2.55) / 100, .001);
-        let borderAlpha = Math.round(borderColor.alpha / 2.55) / 100;
+        const {settings} = Docking.DockManager;
+        const newAlpha = settings.backgroundOpacity;
 
-        // The border and background alphas should remain in sync
-        // We also limit the borderAlpha to a maximum of 1 (full opacity)
-        borderAlpha = Math.min((borderAlpha / backgroundAlpha) * newAlpha, 1);
+        // Default opacity-adjusted colors from theme defaults.
+        const backgroundAlpha = Math.max(Math.round(backgroundColor.alpha / 2.55) / 100, .001);
+        const rawBorderAlpha = Math.round(innerBorderColor.alpha / 2.55) / 100;
+        const borderAlpha = Math.min((rawBorderAlpha / backgroundAlpha) * newAlpha, 1);
 
         this._customizedBackground = `rgba(${
             backgroundColor.red},${
             backgroundColor.green},${
             backgroundColor.blue},${
             newAlpha})`;
-
         this._customizedBorder = `rgba(${
-            borderColor.red},${
-            borderColor.green},${
-            borderColor.blue},${
+            innerBorderColor.red},${
+            innerBorderColor.green},${
+            innerBorderColor.blue},${
             borderAlpha})`;
-    }
-
-    _getDefaultColors() {
-        // Remove custom style
-        const oldStyle = this._dash._background.get_style();
-        this._dash._background.set_style(null);
-
-        const themeNode = this._dash._background.get_theme_node();
-        this._dash._background.set_style(oldStyle);
-
-        const backgroundColor = themeNode.get_background_color();
-
-        // Just in case the theme has different border colors ..
-        // We want to find the inside border-color of the dock because it is
-        // the side most visible to the user. We do this by finding the side
-        // opposite the position
-        const position = Utils.getPosition();
-        let side = position + 2;
-        if (side > 3)
-            side = Math.abs(side - 4);
-
-        const borderColor = themeNode.get_border_color(side);
-
-        return [backgroundColor, borderColor];
-    }
-
-    _updateDashColor() {
-        // Retrieve the color. If needed we will adjust it before passing it to
-        // this._transparency.
-        let [backgroundColor] = this._getDefaultColors();
-
-        if (!backgroundColor)
-            return;
-
-        const {settings} = Docking.DockManager;
 
         if (settings.customBackgroundColor) {
-            // When applying a custom color, we need to check the alpha value,
-            // if not the opacity will always be overridden by the color below.
-            // Note that if using 'dynamic' transparency modes,
-            // the opacity will be set by the opaque/transparent styles anyway.
-            let newAlpha = Math.round(backgroundColor.alpha / 2.55) / 100;
-
-            ({backgroundColor} = settings);
-            // backgroundColor is a string like rgb(0,0,0)
-            const Color = Clutter.Color ?? Cogl.Color;
-            const [ret, color] = Color.from_string(backgroundColor);
+            let colorAlpha = Math.round(backgroundColor.alpha / 2.55) / 100;
+            const customColorStr = settings.backgroundColor;
+            const [ret, color] = Cogl.Color.from_string(customColorStr);
             if (!ret) {
-                logError(new Error(`${backgroundColor} is not a valid color string`));
+                logError(new Error(`${customColorStr} is not a valid color string`));
                 return;
             }
 
             if (settings.transparencyMode === TransparencyMode.FIXED) {
-                newAlpha = settings.backgroundOpacity;
+                colorAlpha = settings.backgroundOpacity;
                 this._customizedBackground =
-                    `rgba(${color.red}, ${color.green}, ${color.blue}, ${newAlpha})`;
+                    `rgba(${color.red}, ${color.green}, ${color.blue}, ${colorAlpha})`;
             } else {
-                this._customizedBackground = backgroundColor;
+                this._customizedBackground = customColorStr;
             }
 
             this._customizedBorder = this._customizedBackground;
 
             if (settings.transparencyMode === TransparencyMode.DYNAMIC) {
-                color.alpha = newAlpha * 255;
+                color.alpha = colorAlpha * 255;
                 this._transparency.setColor(color);
             }
         } else if (settings.transparencyMode === TransparencyMode.DYNAMIC) {
-            // backgroundColor is a {Clutter,Cogl}.Color object
             this._transparency.setColor(backgroundColor);
         }
     }
@@ -272,7 +256,7 @@ export class ThemeManager {
         else
             this._actor.remove_style_class_name('running-dots');
 
-        // If not the built-in theme option is not selected
+        // If the built-in theme option is not selected
         if (!settings.applyCustomTheme) {
             if (settings.forceStraightCorner)
                 this._actor.add_style_class_name('straight-corner');
@@ -287,20 +271,16 @@ export class ThemeManager {
         if (this._destroyed)
             throw new Error(`Impossible to update a destroyed ${this.constructor.name}`);
         this._updateCustomStyleClasses();
-        this._updateDashOpacity();
-        this._updateDashColor();
         this._adjustTheme();
         this.emit('updated');
     }
 
     /**
-     * Reimported back and adapted from atomdock
+     * Single-pass background styling: reads base theme colors at most once and
+     * writes inline style at most once only when changed.
      */
     _adjustTheme() {
         const {settings} = Docking.DockManager;
-
-        // Remove prior style edits
-        this._dash._background.set_style(null);
         this._transparency.disable();
 
         // High contrast owns the final say over either the built-in or Shell
@@ -313,21 +293,22 @@ export class ThemeManager {
 
         // If built-in theme is enabled do nothing else unless accessibility
         // requires an opaque surface.
-        if (settings.applyCustomTheme && !highContrast)
+        if (settings.applyCustomTheme && !highContrast) {
+            this._setBackgroundStyle(null);
             return;
+        }
 
-        let newStyle = '';
+        const {
+            backgroundColor,
+            innerBorderColor,
+            topBorderColor: borderColor,
+            topBorderWidth: borderWidth,
+        } = this._readBaseThemeMetrics();
+
         const position = Utils.getPosition(settings);
 
-        // obtain theme border settings
-        const themeNode = this._dash._background.get_theme_node();
-        const borderColor = themeNode.get_border_color(St.Side.TOP);
-        const borderWidth = themeNode.get_border_width(St.Side.TOP);
-
-        // We're copying border and corner styles to left border and top-left
-        // corner, also removing bottom border and bottom-right corner styles
+        // Copy border styles to the side missing from the default Shell theme.
         let borderMissingStyle = '';
-
         if (this._rtl && (position !== St.Side.RIGHT)) {
             borderMissingStyle = `border-right: ${borderWidth}px solid ${
                 borderColor.to_string()};`;
@@ -336,35 +317,34 @@ export class ThemeManager {
                 borderColor.to_string()};`;
         }
 
-        newStyle = borderMissingStyle;
+        let newStyle = borderMissingStyle;
 
         if (highContrast) {
-            const backgroundColor = themeNode.get_background_color();
             newStyle += `background-color: rgba(${backgroundColor.red}, ` +
                 `${backgroundColor.green}, ${backgroundColor.blue}, 1); ` +
                 `border-color: rgba(${borderColor.red}, ${borderColor.green}, ` +
                 `${borderColor.blue}, 1); transition-delay: 0s; ` +
                 'transition-duration: 0ms;';
-            this._dash._background.set_style(newStyle);
+            this._setBackgroundStyle(newStyle);
             return;
         }
 
-        if (newStyle) {
-            // I do call set_style possibly twice so that only the background gets the transition.
-            // The transition-property css rules seems to be unsupported
-            this._dash._background.set_style(newStyle);
-        }
+        this._computeCustomizedColors(backgroundColor, innerBorderColor);
 
-        // Customize background
+        // Customize background in a single style application.
         const fixedTransparency = settings.transparencyMode === TransparencyMode.FIXED;
         const defaultTransparency = settings.transparencyMode === TransparencyMode.DEFAULT;
         if (!defaultTransparency && !fixedTransparency) {
+            this._transparency.setBaseStyle(newStyle);
             this._transparency.enable();
+            this._lastBackgroundStyle = this._dash._background.get_style();
         } else if (!defaultTransparency || settings.customBackgroundColor) {
             newStyle = `${newStyle}background-color:${this._customizedBackground}; ` +
                        `border-color:${this._customizedBorder}; ` +
                        'transition-delay: 0s; transition-duration: 0.250s;';
-            this._dash._background.set_style(newStyle);
+            this._setBackgroundStyle(newStyle);
+        } else {
+            this._setBackgroundStyle(newStyle || null);
         }
     }
 
@@ -378,7 +358,7 @@ export class ThemeManager {
             'background-color',
             'apply-custom-theme',
             'custom-theme-shrink',
-            'custom-theme-running-dots',
+            'running-indicator-style',
             'extend-height',
             'force-straight-corner'];
 
@@ -415,10 +395,20 @@ class Transparency {
         this._opaqueAlphaBorder = '0.5';
         this._transparentTransition = '0ms';
         this._opaqueTransition = '0ms';
-        this._base_actor_style = '';
+        this._baseActorStyle = '';
+        this._cachedThemeAlphas = null;
+        this._lastAppliedStyle = null;
 
         this._signalsHandler = new Utils.GlobalSignalsHandler();
         this._trackedWindows = new Map();
+    }
+
+    invalidateThemeCache() {
+        this._cachedThemeAlphas = null;
+    }
+
+    setBaseStyle(style) {
+        this._baseActorStyle = style || '';
     }
 
     enable() {
@@ -426,27 +416,15 @@ class Transparency {
         // although it should never happen
         this.disable();
 
-        this._base_actor_style = this._actor.get_style();
-        if (!this._base_actor_style)
-            this._base_actor_style = '';
-
-
-        let addedSignal = 'child-added';
-        let removedSignal = 'child-removed';
-
-        // for compatibility with Gnome Shell 45
-        if (GObject.signal_lookup('actor-added', global.window_group)) {
-            addedSignal = 'actor-added';
-            removedSignal = 'actor-removed';
-        }
+        this._lastAppliedStyle = null;
 
         this._signalsHandler.addWithLabel(Labels.TRANSPARENCY, [
             global.window_group,
-            addedSignal,
+            'child-added',
             this._onWindowActorAdded.bind(this),
         ], [
             global.window_group,
-            removedSignal,
+            'child-removed',
             this._onWindowActorRemoved.bind(this),
         ], [
             global.window_manager,
@@ -472,11 +450,9 @@ class Transparency {
             this._onWindowActorAdded(null, win);
         }, this);
 
+        this._updateStyles();
         if (this._actor.get_stage())
             this._updateSolidStyle();
-
-        this._updateStyles();
-        this._updateSolidStyle();
 
         this.emit('transparency-enabled');
     }
@@ -560,12 +536,15 @@ class Transparency {
     _updateSolidStyle() {
         const isNear = this._dockIsNear();
         this._lastSolidStyleIsNear = isNear;
+        const targetStyle = isNear ? this._opaque_style : this._transparent_style;
+        if (targetStyle !== this._lastAppliedStyle) {
+            this._lastAppliedStyle = targetStyle;
+            this._backgroundActor.set_style(targetStyle);
+        }
         if (isNear) {
-            this._backgroundActor.set_style(this._opaque_style);
             this._dockActor.remove_style_class_name('transparent');
             this._dockActor.add_style_class_name('opaque');
         } else {
-            this._backgroundActor.set_style(this._transparent_style);
             this._dockActor.remove_style_class_name('opaque');
             this._dockActor.add_style_class_name('transparent');
         }
@@ -629,16 +608,16 @@ class Transparency {
     _updateStyles() {
         this._getAlphas();
 
-        this._transparent_style = `${this._base_actor_style
-        }background-color: rgba(${
-            this._backgroundColor}, ${this._transparentAlpha});` +
+        this._transparent_style = `${this._baseActorStyle}` +
+            `background-color: rgba(${
+                this._backgroundColor}, ${this._transparentAlpha});` +
             `border-color: rgba(${
                 this._backgroundColor}, ${this._transparentAlphaBorder});` +
             `transition-duration: ${this._transparentTransition}ms;`;
 
-        this._opaque_style = `${this._base_actor_style
-        }background-color: rgba(${
-            this._backgroundColor}, ${this._opaqueAlpha});` +
+        this._opaque_style = `${this._baseActorStyle}` +
+            `background-color: rgba(${
+                this._backgroundColor}, ${this._opaqueAlpha});` +
             `border-color: rgba(${
                 this._backgroundColor},${this._opaqueAlphaBorder});` +
             `transition-duration: ${this._opaqueTransition}ms;`;
@@ -648,30 +627,49 @@ class Transparency {
 
     setColor(color) {
         this._backgroundColor = `${color.red},${color.green},${color.blue}`;
-        this._updateStyles();
     }
 
     _getAlphas() {
-        // Create dummy object and add to the uiGroup to get it to the stage
-        const dummyObject = new St.Bin({
-            name: 'xdockContainer',
-        });
-        Main.uiGroup.add_child(dummyObject);
+        if (!this._cachedThemeAlphas) {
+            // Measure CSS theme defaults once per theme generation rather than
+            // mutating Main.uiGroup on every settings change.
+            const dummyObject = new St.Bin({name: 'xdockContainer'});
+            Main.uiGroup.add_child(dummyObject);
 
-        dummyObject.add_style_class_name('dummy-opaque');
-        let themeNode = dummyObject.get_theme_node();
-        this._opaqueAlpha = themeNode.get_background_color().alpha / 255;
-        this._opaqueAlphaBorder = themeNode.get_border_color(0).alpha / 255;
-        this._opaqueTransition = themeNode.get_transition_duration();
+            dummyObject.add_style_class_name('dummy-opaque');
+            let themeNode = dummyObject.get_theme_node();
+            const opaqueAlpha = themeNode.get_background_color().alpha / 255;
+            const opaqueAlphaBorder = themeNode.get_border_color(0).alpha / 255;
+            const opaqueTransition = themeNode.get_transition_duration();
 
-        dummyObject.add_style_class_name('dummy-transparent');
-        themeNode = dummyObject.get_theme_node();
-        this._transparentAlpha = themeNode.get_background_color().alpha / 255;
-        this._transparentAlphaBorder = themeNode.get_border_color(0).alpha / 255;
-        this._transparentTransition = themeNode.get_transition_duration();
+            dummyObject.remove_style_class_name('dummy-opaque');
+            dummyObject.add_style_class_name('dummy-transparent');
+            themeNode = dummyObject.get_theme_node();
+            const transparentAlpha = themeNode.get_background_color().alpha / 255;
+            const transparentAlphaBorder = themeNode.get_border_color(0).alpha / 255;
+            const transparentTransition = themeNode.get_transition_duration();
 
-        Main.uiGroup.remove_child(dummyObject);
-        dummyObject.destroy();
+            Main.uiGroup.remove_child(dummyObject);
+            dummyObject.destroy();
+
+            this._cachedThemeAlphas = {
+                opaqueAlpha,
+                opaqueAlphaBorder,
+                opaqueTransition,
+                transparentAlpha,
+                transparentAlphaBorder,
+                transparentTransition,
+            };
+        }
+
+        ({
+            opaqueAlpha: this._opaqueAlpha,
+            opaqueAlphaBorder: this._opaqueAlphaBorder,
+            opaqueTransition: this._opaqueTransition,
+            transparentAlpha: this._transparentAlpha,
+            transparentAlphaBorder: this._transparentAlphaBorder,
+            transparentTransition: this._transparentTransition,
+        } = this._cachedThemeAlphas);
 
         const {settings} = Docking.DockManager;
 

@@ -4,15 +4,18 @@ import {
     Clutter,
     GLib,
     GObject,
+    Meta,
     Shell,
     St,
 } from './dependencies/gi.js';
 
 import {
+    AppDisplay,
     AppFavorites,
     Dash,
     DND,
     Main,
+    Overview,
 } from './dependencies/shell/ui.js';
 
 import {
@@ -24,7 +27,6 @@ import {
     AppIcons,
     AppLauncher,
     Docking,
-    Motion,
     Theming,
     Utils,
 } from './imports.js';
@@ -32,17 +34,15 @@ import {
 import {animationsEnabled} from './animationSettings.js';
 import {IconAnimator} from './iconAnimator.js';
 import {IconDropAnimation} from './iconDropAnimation.js';
+import {SlotKind, StripStore} from './stripStore.js';
 
-// module "Dash" did not export DASH_ANIMATION_TIME in old versions
-// so we just define it like it is defined in Dash;
-// taken from https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/main/js/ui/dash.js
 const DASH_ANIMATION_TIME = Dash.DASH_ANIMATION_TIME ?? 200;
+const DASH_ITEM_HOVER_TIMEOUT = Dash.DASH_ITEM_HOVER_TIMEOUT ?? 300;
+const OVERVIEW_ANIMATION_TIME = Overview.ANIMATION_TIME ?? 250;
 // `Util` binds misc/util.js, which has never exported SCROLL_TIME -- the value
 // lives as a non-exported const in misc/animationUtils.js. Reading it off the
 // namespace yields undefined, and `ease()` floors an undefined duration to 0,
 // so the scroll became a hard jump with the easing mode silently discarded.
-// Same `??` shape as DASH_ANIMATION_TIME above: if a future Shell exports it,
-// we pick theirs up; otherwise we use upstream's own value.
 const SCROLL_TIME = Util.SCROLL_TIME ?? 100;
 const DASH_VISIBILITY_TIMEOUT = 3;
 
@@ -52,15 +52,36 @@ const Labels = Object.freeze({
 });
 
 /**
- * Extend DashItemContainer
+ * Resolve a Shell.App from a DND drag source without calling private
+ * Dash.Dash static helpers.
  *
- * - set label position based on dash orientation
- *
+ * @param {*} source DND drag source actor or delegate
+ * @returns {Shell.App|null}
+ */
+function getAppFromSource(source) {
+    if (source instanceof AppDisplay.AppIcon)
+        return source.app;
+    return null;
+}
+
+/**
+ * Lightweight per-slot container preserving St.Widget accessibility, keyboard
+ * focus, BoxPointer anchoring, and hover labels while delegating all strip
+ * positioning and scaling to DockStripLayout + StripStore.
  */
 const DockDashItemContainer = GObject.registerClass(
 class DockDashItemContainer extends Dash.DashItemContainer {
     _init(position) {
         super._init();
+
+        // DashItemContainer initializes at scale 0 / opacity 0 for Shell's own
+        // show() tween. StripStore's presence spring drives entry and exit
+        // continuously instead, so containers start neutral.
+        this.set({
+            scale_x: 1,
+            scale_y: 1,
+            opacity: 255,
+        });
 
         Utils.deferActorDestroy(this.label);
         this.label?.add_style_class_name(Theming.PositionStyleClass[position]);
@@ -68,14 +89,12 @@ class DockDashItemContainer extends Dash.DashItemContainer {
             this.label?.add_style_class_name('shrink');
         AppIcons.trackItemDestroyed(this);
         this._magnifyScale = 1;
+        this._stripPresence = 1;
         this._magnifyHorizontal = position === St.Side.TOP || position === St.Side.BOTTOM;
+        this._lastLabelX = NaN;
+        this._lastLabelY = NaN;
     }
 
-    // Magnification reserves its room through allocation, never through a
-    // transform on this reactive container: a scaled reactive actor picks
-    // somewhere other than where layout put it (measured; see appIcons.js),
-    // while a wider allocation is simply where the icon is. The visible
-    // growth is painted by the child's clone in the ui group.
     setMagnifyScale(scale) {
         const quantized = Math.round(scale * 1000) / 1000;
         if (quantized === this._magnifyScale)
@@ -83,6 +102,51 @@ class DockDashItemContainer extends Dash.DashItemContainer {
         this._magnifyScale = quantized;
         this.child?.setMagnifyScale?.(quantized);
         this.queue_relayout();
+    }
+
+    setStripPresence(presence) {
+        const clamped = Math.min(1, Math.max(0, presence));
+        if (Math.abs(clamped - this._stripPresence) < 0.0005)
+            return;
+        this._stripPresence = clamped;
+        this.opacity = Math.round(255 * clamped);
+        if (this.child) {
+            const s = clamped >= 0.999 ? 1 : Math.max(0.01, clamped);
+            this.child.set_pivot_point(0.5, 0.5);
+            this.child.set_scale(s, s);
+        }
+        this.queue_relayout();
+    }
+
+    vfunc_get_preferred_width(forHeight) {
+        const [min, nat] = super.vfunc_get_preferred_width(forHeight);
+        const factor = this._magnifyHorizontal
+            ? this._magnifyScale * this._stripPresence : 1;
+        return factor !== 1 ? [min * factor, nat * factor] : [min, nat];
+    }
+
+    vfunc_get_preferred_height(forWidth) {
+        const [min, nat] = super.vfunc_get_preferred_height(forWidth);
+        const factor = !this._magnifyHorizontal
+            ? this._magnifyScale * this._stripPresence : 1;
+        return factor !== 1 ? [min * factor, nat * factor] : [min, nat];
+    }
+
+    getRestAxisMetrics(isHorizontal, ensureStyle = true) {
+        if (ensureStyle) {
+            this.ensure_style();
+            this.child?.ensure_style?.();
+        }
+        const [, nat] = isHorizontal
+            ? super.vfunc_get_preferred_width(-1)
+            : super.vfunc_get_preferred_height(-1);
+        const marginStart = isHorizontal ? this.margin_left : this.margin_top;
+        const marginEnd = isHorizontal ? this.margin_right : this.margin_bottom;
+        return {
+            restSize: nat > 0 ? nat : 0,
+            marginStart: marginStart > 0 ? marginStart : 0,
+            marginEnd: marginEnd > 0 ? marginEnd : 0,
+        };
     }
 
     getMagnifyAxisCenter() {
@@ -93,28 +157,28 @@ class DockDashItemContainer extends Dash.DashItemContainer {
     }
 
     setMagnifyTranslation(value) {
-        if (this._magnifyHorizontal)
+        if (this._magnifyHorizontal) {
+            if (this.translation_x === value)
+                return;
             this.translation_x = value;
-        else
+        } else {
+            if (this.translation_y === value)
+                return;
             this.translation_y = value;
+        }
+        this.child?.syncFloatFromStrip?.();
         if (this.label?.visible)
             this.syncLabelPosition();
     }
 
-    vfunc_get_preferred_width(forHeight) {
-        const [min, nat] = super.vfunc_get_preferred_width(forHeight);
-        return this._magnifyHorizontal && this._magnifyScale !== 1
-            ? [min * this._magnifyScale, nat * this._magnifyScale] : [min, nat];
-    }
-
-    vfunc_get_preferred_height(forWidth) {
-        const [min, nat] = super.vfunc_get_preferred_height(forWidth);
-        return !this._magnifyHorizontal && this._magnifyScale !== 1
-            ? [min * this._magnifyScale, nat * this._magnifyScale] : [min, nat];
-    }
-
     showLabel() {
         return AppIcons.itemShowLabel.call(this);
+    }
+
+    hideLabel() {
+        this._lastLabelX = NaN;
+        this._lastLabelY = NaN;
+        super.hideLabel();
     }
 
     // Keeps a showing label on the magnified icon as it grows, shrinks and
@@ -124,72 +188,139 @@ class DockDashItemContainer extends Dash.DashItemContainer {
             !this.label.get_stage())
             return;
         const [x, y] = AppIcons.itemPlaceLabel.call(this);
+        if (x === this._lastLabelX && y === this._lastLabelY)
+            return;
+        this._lastLabelX = x;
+        this._lastLabelY = y;
         this.label.set_position(x, y);
     }
 
-    // we override the method show taken from:
-    // https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/main/js/ui/dash.js
-    // in order to apply a little modification at the end of the animation
-    // which makes sure that the icon background is not blurry
-    show(animate) {
+    show(_animate) {
         if (this.child == null)
             return;
+        this.set_scale(1, 1);
+        this.opacity = Math.round(255 * this._stripPresence);
+    }
+});
 
-        this.ease({
-            scale_x: 1,
-            scale_y: 1,
-            opacity: 255,
-            duration: animate ? DASH_ANIMATION_TIME : 0,
-            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-            onComplete: () => {
-                // when the animation is ended, we simulate
-                // a hover to gain back focus and unblur the
-                // background
-                this.set_hover(true);
-            },
+/**
+ * Single-pass O(N) Clutter.LayoutManager for the dock icon strip.
+ *
+ * Replaces St.BoxLayout on the strip so magnification scales, slot enter/exit
+ * presence, and virtual drag-insertion gaps are allocated directly from
+ * StripStore's unified 1D layout without Dash.Dash placeholders or BoxLayout
+ * size-request feedback loops.
+ */
+const DockStripLayout = GObject.registerClass(
+class DockStripLayout extends Clutter.LayoutManager {
+    _init(dash) {
+        super._init();
+        this._dash = dash;
+    }
+
+    vfunc_get_preferred_width(container, forHeight) {
+        if (!container.get_stage())
+            return [0, 0];
+
+        if (this._dash._isHorizontal) {
+            const total = Math.ceil(this._dash._getPreferredStripAxisLength());
+            return [0, total];
+        }
+
+        let minW = 0;
+        let natW = 0;
+        for (const child of container.get_children()) {
+            if (!child.visible)
+                continue;
+            const [cMin, cNat] = child.get_preferred_width(forHeight);
+            if (cMin > minW)
+                minW = cMin;
+            if (cNat > natW)
+                natW = cNat;
+        }
+        return [minW, natW];
+    }
+
+    vfunc_get_preferred_height(container, forWidth) {
+        if (!container.get_stage())
+            return [0, 0];
+
+        if (!this._dash._isHorizontal) {
+            const total = Math.ceil(this._dash._getPreferredStripAxisLength());
+            return [0, total];
+        }
+
+        let minH = 0;
+        let natH = 0;
+        for (const child of container.get_children()) {
+            if (!child.visible)
+                continue;
+            const [cMin, cNat] = child.get_preferred_height(forWidth);
+            if (cMin > minH)
+                minH = cMin;
+            if (cNat > natH)
+                natH = cNat;
+        }
+        return [minH, natH];
+    }
+
+    vfunc_allocate(container, box) {
+        const dash = this._dash;
+        const layout = dash._ensureStripLayout();
+        const isHorizontal = dash._isHorizontal;
+        const availW = Math.max(0, box.get_width());
+        const availH = Math.max(0, box.get_height());
+        const availAxis = isHorizontal ? availW : availH;
+        const anchor = dash._getStripAnchor();
+        const baseOffset = Math.max(0, availAxis - layout.liveTotal) * anchor;
+
+        for (let i = 0; i < dash._store.slots.length; i++) {
+            const slot = dash._store.slots[i];
+            const item = layout.items[i];
+            const actor = slot.meta?.actor;
+            if (!actor || !actor.visible || !item)
+                continue;
+
+            const mStart = (item.marginStart ?? 0) * item.presence;
+            const mEnd = (item.marginEnd ?? 0) * item.presence;
+            const start = baseOffset + item.x - mStart;
+            const end = baseOffset + item.x + item.allocSize + mEnd;
+            const a1 = Math.round(start);
+            const a2 = Math.max(a1, Math.round(end));
+            const span = a2 - a1;
+
+            if (isHorizontal) {
+                actor.allocate_available_size(
+                    box.x1 + a1, box.y1, span, availH);
+            } else {
+                actor.allocate_available_size(
+                    box.x1, box.y1 + a1, availW, span);
+            }
+        }
+
+        dash._syncStripSubpixels(layout, box, baseOffset);
+    }
+});
+
+const DockStripActor = GObject.registerClass(
+class DockStripActor extends St.Widget {
+    _init(dash) {
+        super._init({
+            clip_to_allocation: false,
+            layout_manager: new DockStripLayout(dash),
         });
+        this._delegate = dash;
     }
 });
-
-const DockDashIconsBox = GObject.registerClass(
-class DockDashIconsBox extends St.BoxLayout {
-    vfunc_allocate(box) {
-        super.vfunc_allocate(box);
-        this._delegate?._syncMagnifyLayout();
-    }
-});
-
-const DockDashIconsVerticalLayout = GObject.registerClass(
-    class DockDashIconsVerticalLayout extends Clutter.BoxLayout {
-        _init() {
-            super._init({
-                orientation: Clutter.Orientation.VERTICAL,
-            });
-        }
-
-        vfunc_get_preferred_height(container, forWidth) {
-            const [natHeight] = super.vfunc_get_preferred_height(container, forWidth);
-            return [natHeight, 0];
-        }
-    });
-
 
 const baseIconSizes = [16, 22, 24, 32, 48, 64, 96, 128];
 
 /**
- * This class is a fork of the upstream dash class (ui.dash.js)
+ * Self-contained dock dash backed by StripStore + DockStripLayout.
  *
- * Summary of changes:
- * - disconnect global signals adding a destroy method;
- * - play animations even when not in overview mode
- * - set a maximum icon size
- * - show running and/or favorite applications
- * - hide showApps label when the custom menu is shown.
- * - add scrollview
- *   ensure actor is visible on keyfocus inseid the scrollview
- * - add 128px icon size, might be useful for hidpi display
- * - sync minimization application target position.
- * - keep running apps ordered.
+ * Owns its icon strip, pluggable slots, spring-driven magnification, virtual
+ * drag-and-drop insertion gap, and hover labels directly with zero delegation
+ * to GNOME Shell's private Dash.Dash.prototype methods.
  */
 export const DockDash = GObject.registerClass({
     Properties: {
@@ -213,7 +344,6 @@ export const DockDash = GObject.registerClass({
     },
 }, class DockDash extends St.Widget {
     _init(monitorIndex) {
-        // Initialize icon variables and size
         super._init({
             name: 'dash',
             offscreen_redirect: Clutter.OffscreenRedirect.ALWAYS,
@@ -229,30 +359,39 @@ export const DockDash = GObject.registerClass({
         this._signalsHandler = new Utils.GlobalSignalsHandler(this);
 
         this._separator = null;
-
         this._monitorIndex = monitorIndex;
         this._position = Utils.getPosition();
         this._isHorizontal = (this._position === St.Side.TOP) ||
                                (this._position === St.Side.BOTTOM);
 
-        this._dragPlaceholder = null;
-        this._dragPlaceholderPos = -1;
-        this._animatingPlaceholdersCount = 0;
+        // Unified pure strip state store & frame engine.
+        this._store = new StripStore();
+        this._currentLayout = null;
+        this._stripTimeline = null;
+        this._stripStartedAt = 0;
+        this._magnifyTimelineActivated = false;
+        this._lastStepLayoutWidth = -1;
+
         this._iconDrop = new IconDropAnimation();
         this._dropAppId = null;
+        this._dragMonitor = null;
+        this._dragCancelled = false;
+        this._dragSourceFavIndex = -1;
+
         this._magnifyVisible = false;
         this._magnifyCursorTracker = null;
         this._magnifyCursorId = 0;
-        this._magnifyPointer = null;
-        this._magnifyInfluence = 0;
-        this._magnifyFreezes = new Set();
-        this._magnifyRebasePending = false;
-        this._magnifyRest = null;
-        this._magnifyTimeline = null;
-        this._magnifyRebasing = false;
-        this._magnifyLayoutId = 0;
         this._magnifyStageX = NaN;
         this._magnifyStageY = NaN;
+        this._magnifyReleases = new Map();
+        this._anchorOrigin = NaN;
+        this._anchorRestTotal = 0;
+        this._anchorAcrossStart = NaN;
+        this._anchorAcrossSize = 0;
+        this._anchorOutside = 0;
+        this._anchorPitch = 0;
+        this._restOriginValid = false;
+
         this._showLabelTimeoutId = 0;
         this._resetHoverTimeoutId = 0;
         this._labelShowing = false;
@@ -271,7 +410,7 @@ export const DockDash = GObject.registerClass({
         this._scrollView = new Utils.DockScrollView({
             name: 'xdockDashScrollview',
             hscrollbar_policy: this._isHorizontal ? St.PolicyType.EXTERNAL : St.PolicyType.NEVER,
-            vscrollbar_policy: this._isHorizontal ?  St.PolicyType.NEVER : St.PolicyType.EXTERNAL,
+            vscrollbar_policy: this._isHorizontal ? St.PolicyType.NEVER : St.PolicyType.EXTERNAL,
             x_expand: this._isHorizontal,
             y_expand: !this._isHorizontal,
             enable_mouse_scrolling: false,
@@ -288,16 +427,13 @@ export const DockDash = GObject.registerClass({
         this._boxContainer.add_style_class_name(Theming.PositionStyleClass[this._position]);
 
         const rtl = Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
-        this._box = new DockDashIconsBox({
-            orientation,
-            clip_to_allocation: false,
-            ...!this._isHorizontal ? {layout_manager: new DockDashIconsVerticalLayout()} : {},
+        this._box = new DockStripActor(this);
+        this._box.set({
             x_align: rtl ? Clutter.ActorAlign.END : Clutter.ActorAlign.START,
             y_align: this._isHorizontal ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START,
             y_expand: !this._isHorizontal,
             x_expand: this._isHorizontal,
         });
-        this._box._delegate = this;
         this._boxContainer.add_child(this._box);
         Utils.addActor(this._scrollView, this._boxContainer);
         this._dashContainer.add_child(this._scrollView);
@@ -313,7 +449,7 @@ export const DockDash = GObject.registerClass({
         });
         if (!this._isHorizontal)
             this._showAppsIcon.y_align = Clutter.ActorAlign.START;
-        this._hookUpLabel(this._showAppsIcon);
+        this._hookUpLabel(this._showAppsIcon, this._showAppsIcon);
         this._showAppsIcon.connect('menu-state-changed', (_icon, opened) => {
             this._itemMenuStateChanged(this._showAppsIcon, opened);
         });
@@ -342,7 +478,6 @@ export const DockDash = GObject.registerClass({
         this._workId = Main.initializeDeferredWork(this._box, this._redisplay.bind(this));
 
         this._appSystem = Shell.AppSystem.get_default();
-
         this.iconAnimator = new IconAnimator(this);
 
         this._signalsHandler.add([
@@ -350,6 +485,17 @@ export const DockDash = GObject.registerClass({
             'installed-changed',
             () => {
                 AppFavorites.getAppFavorites().reload();
+                for (const slot of this._store.slots) {
+                    if (slot.removing || slot.kind === SlotKind.SEPARATOR)
+                        continue;
+                    const actor = slot.meta?.actor;
+                    const app = slot.meta?.app;
+                    if (actor && !actor._itemDestroyed) {
+                        actor.child?.icon?.update?.();
+                        if (app?.get_name)
+                            actor.setLabelText?.(app.get_name());
+                    }
+                }
                 this._queueRedisplay();
             },
         ], [
@@ -387,7 +533,6 @@ export const DockDash = GObject.registerClass({
         ]);
 
         this.connect('destroy', this._onDestroy.bind(this));
-
         this._signalsHandler.add(Docking.DockManager.settings, 'changed::magnify-icons',
             () => {
                 this._syncMagnify();
@@ -405,45 +550,87 @@ export const DockDash = GObject.registerClass({
             });
         this._signalsHandler.add(Docking.DockManager.settings, 'changed::magnify-range-factor',
             () => {
-                this._rebaseMagnify();
+                this.invalidateMagnifyGeometry();
                 this._queueRedisplay();
             });
         this.connect('notify::mapped', () => this._syncMagnify());
-        // An icon's menu holds the dock as it is, magnified or not, wherever
-        // the pointer goes; once it has closed the row follows the pointer
-        // again, easing back to rest if it has left the dock. This is how the
-        // macOS Dock treats its menus. The menu opens past the magnified icon
-        // (see DockAbstractAppIcon._clearMagnifiedIcon). The launcher holds
-        // the dock the same way (appLauncher.js).
-        this._magnifyReleases = new Map();
-        const rebaseMagnifyForIcon = (_box, child) => {
-            // Redisplay temporarily removes the separator even when every
-            // icon stays put. Only icon membership changes invalidate an
-            // active snapshot.
-            if (child.setMagnifyScale)
-                this._rebaseMagnify();
+        this._box.connectObject('notify::allocation', () => {
+            if (this._store.influence.value === 0 && !this._stripTimeline?.is_playing())
+                this._restOriginValid = false;
+        }, this);
+    }
+
+    // Public extensible SlotProvider API for future dock slot types.
+    registerSlotProvider(provider) {
+        this._store.registerSlotProvider(provider);
+        this._queueRedisplay();
+    }
+
+    unregisterSlotProvider(providerId) {
+        this._store.unregisterSlotProvider(providerId);
+        this._queueRedisplay();
+    }
+
+    get isMagnifying() {
+        return this._store.influence.value > 0 || Boolean(this._stripTimeline?.is_playing());
+    }
+
+    // Compatibility getters for existing diagnostics & native test suites.
+    get _magnifyInfluence() {
+        return this._store.influence.value;
+    }
+
+    get _magnifyTimeline() {
+        return this._magnifyTimelineActivated ? this._stripTimeline : null;
+    }
+
+    get _magnifyRebasing() {
+        return false;
+    }
+
+    get _magnifyLayoutId() {
+        return 0;
+    }
+
+    get _dragPlaceholder() {
+        return this._store.dropGapIndex >= 0
+            ? {index: this._store.dropGapIndex, width: this._store.dropGapWidth.value}
+            : null;
+    }
+
+    get _dragPlaceholderPos() {
+        return this._store.dropGapIndex;
+    }
+
+    get _magnifyRest() {
+        if (!this._restOriginValid || !this._currentLayout)
+            return null;
+        const items = [];
+        const scales = [];
+        for (let i = 0; i < this._store.slots.length; i++) {
+            const slot = this._store.slots[i];
+            const item = this._currentLayout.items[i];
+            if (slot.kind !== SlotKind.SEPARATOR && slot.meta?.actor && item) {
+                items.push(slot.meta.actor);
+                scales.push(item.scale);
+            }
+        }
+        return {
+            items,
+            scales,
+            total: this._currentLayout.restTotal,
+            axisStart: this._liveRestOrigin(this._currentLayout),
+            pitch: this._currentLayout.pitch,
         };
-        this._box.connectObject('child-added', rebaseMagnifyForIcon,
-            'child-removed', rebaseMagnifyForIcon,
-            'notify::allocation', () => {
-                // The animation changes allocations itself. Keep the resting
-                // geometry stable until the whole row has shrunk again.
-                if (this._magnifyInfluence === 0 && !this._magnifyTimeline?.is_playing())
-                    this._magnifyRest = null;
-            }, this);
     }
 
     vfunc_get_preferred_height(forWidth) {
-        // Overview can request the replacement dash during startup, before
-        // LayoutManager adds its dock to the stage. St cannot resolve a theme
-        // node until then; the first staged allocation measures it again.
         if (!this.get_stage())
             return [0, 0];
         const [minHeight, natHeight] = super.vfunc_get_preferred_height.call(this, forWidth);
         if (!this._isHorizontal && this._maxHeight !== -1 && natHeight > this._maxHeight)
             return [minHeight, this._maxHeight];
-        else
-            return [minHeight, natHeight];
+        return [minHeight, natHeight];
     }
 
     vfunc_get_preferred_width(forHeight) {
@@ -452,8 +639,7 @@ export const DockDash = GObject.registerClass({
         const [minWidth, natWidth] = super.vfunc_get_preferred_width.call(this, forHeight);
         if (this._isHorizontal && this._maxWidth !== -1 && natWidth > this._maxWidth)
             return [minWidth, this._maxWidth];
-        else
-            return [minWidth, natWidth];
+        return [minWidth, natWidth];
     }
 
     get _container() {
@@ -464,174 +650,346 @@ export const DockDash = GObject.registerClass({
         [...this._magnifyReleases.values()].forEach(cancel => cancel());
         this._magnifyVisible = false;
         this._disconnectMagnifyCursor();
+        this._removeDragMonitor();
         this._iconDrop.cancel();
-        this._cancelMagnifyLayout();
-        this._magnifyTimeline?.stop();
-        this._magnifyTimeline?.disconnectObject(this);
-        this._magnifyTimeline = null;
-        this._magnifyRest = null;
+        this._stripTimeline?.stop();
+        this._stripTimeline?.disconnectObject(this);
+        this._stripTimeline = null;
+        this._currentLayout = null;
+        this._restOriginValid = false;
         this.iconAnimator.destroy();
 
+        if (this._showLabelTimeoutId) {
+            GLib.source_remove(this._showLabelTimeoutId);
+            this._showLabelTimeoutId = 0;
+        }
+        if (this._resetHoverTimeoutId) {
+            GLib.source_remove(this._resetHoverTimeoutId);
+            this._resetHoverTimeoutId = 0;
+        }
         if (this._requiresVisibilityTimeout) {
             GLib.source_remove(this._requiresVisibilityTimeout);
-            delete this._requiresVisibilityTimeout;
+            this._requiresVisibilityTimeout = 0;
         }
-
         if (this._ensureActorVisibilityTimeoutId) {
             GLib.source_remove(this._ensureActorVisibilityTimeoutId);
-            delete this._ensureActorVisibilityTimeoutId;
+            this._ensureActorVisibilityTimeoutId = 0;
+        }
+        if (this._ensureVisibilityDestroyId) {
+            this._ensureVisibilityActor?.disconnect(this._ensureVisibilityDestroyId);
+            this._ensureVisibilityDestroyId = 0;
+            this._ensureVisibilityActor = null;
         }
     }
 
-
-    _onItemDragBegin(...args) {
-        // Shell's placeholder maths assumes uniform item widths, so
-        // magnification must be back at rest before the first drag motion.
-        this._magnifyFreezes.add('drag');
-        this._iconDrop.cancel();
-        this._resetMagnify();
-        return Dash.Dash.prototype._onItemDragBegin?.call(this, ...args);
+    _queueRedisplay() {
+        Main.queueDeferredWork(this._workId);
     }
 
-    _onItemDragCancelled(...args) {
-        this._magnifyFreezes.delete('drag');
-        return Dash.Dash.prototype._onItemDragCancelled?.call(this, ...args);
+    // --- Hover Labels (self-contained, no Dash.Dash.prototype delegation) ---
+
+    _hookUpLabel(item, syncHandler) {
+        item.child.connect('notify::hover', () => this._syncLabel(item, syncHandler));
+        item.child.connect('clicked', () => {
+            this._labelShowing = false;
+            item.hideLabel();
+        });
+        Main.overview.connectObject('hiding', () => {
+            this._labelShowing = false;
+            item.hideLabel();
+        }, item);
+        syncHandler?.connect('sync-tooltip', () => this._syncLabel(item, syncHandler));
     }
 
-    _onItemDragEnd(...args) {
-        this._magnifyFreezes.delete('drag');
-        return Dash.Dash.prototype._onItemDragEnd?.call(this, ...args);
-    }
+    _syncLabel(item, syncHandler) {
+        if (item._itemDestroyed)
+            return;
 
-    _endItemDrag(...args) {
-        return Dash.Dash.prototype._endItemDrag?.call(this, ...args);
-    }
+        const shouldShow = item.child?.hover &&
+            (!syncHandler || syncHandler.shouldShowTooltip?.() !== false);
 
-    _onItemDragMotion(...args) {
-        return Dash.Dash.prototype._onItemDragMotion?.call(this, ...args);
-    }
-
-    _appIdListToHash(...args) {
-        return Dash.Dash.prototype._appIdListToHash?.call(this, ...args);
-    }
-
-    _queueRedisplay(...args) {
-        return Dash.Dash.prototype._queueRedisplay?.call(this, ...args);
-    }
-
-    _hookUpLabel(...args) {
-        return Dash.Dash.prototype._hookUpLabel?.call(this, ...args);
-    }
-
-    _syncLabel(...args) {
-        return Dash.Dash.prototype._syncLabel?.call(this, ...args);
-    }
-
-    _clearDragPlaceholder(...args) {
-        return Dash.Dash.prototype._clearDragPlaceholder?.call(this, ...args);
-    }
-
-    _clearEmptyDropTarget(...args) {
-        return Dash.Dash.prototype._clearEmptyDropTarget?.call(this, ...args);
-    }
-
-    handleDragOver(source, actor, x, y, time) {
-        let ret;
-        if (this._isHorizontal) {
-            ret = Dash.Dash.prototype.handleDragOver?.call(this, source, actor, x, y, time);
-
-            if (ret === DND.DragMotionResult.CONTINUE)
-                return ret;
-        } else {
-            const propertyInjections = new Utils.PropertyInjectionsHandler();
-            try {
-                propertyInjections.add(this._box, 'width', {
-                    get: () => this._box.get_children().reduce((a, c) => a + c.height, 0),
+        if (shouldShow) {
+            if (this._showLabelTimeoutId === 0) {
+                const timeout = this._labelShowing ? 0 : DASH_ITEM_HOVER_TIMEOUT;
+                this._showLabelTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, timeout, () => {
+                    this._labelShowing = true;
+                    this._showLabelTimeoutId = 0;
+                    if (!item._itemDestroyed)
+                        item.showLabel();
+                    return GLib.SOURCE_REMOVE;
                 });
-
-                if (this._dragPlaceholder) {
-                    propertyInjections.add(this._dragPlaceholder, 'width', {
-                        get: () => this._dragPlaceholder.height,
+                GLib.Source.set_name_by_id(this._showLabelTimeoutId, '[xdock] item.showLabel');
+                if (this._resetHoverTimeoutId > 0) {
+                    GLib.source_remove(this._resetHoverTimeoutId);
+                    this._resetHoverTimeoutId = 0;
+                }
+            }
+        } else {
+            if (this._showLabelTimeoutId > 0) {
+                GLib.source_remove(this._showLabelTimeoutId);
+                this._showLabelTimeoutId = 0;
+            }
+            item.hideLabel();
+            if (this._labelShowing && this._resetHoverTimeoutId === 0) {
+                this._resetHoverTimeoutId = GLib.timeout_add(
+                    GLib.PRIORITY_DEFAULT, DASH_ITEM_HOVER_TIMEOUT, () => {
+                        this._labelShowing = false;
+                        this._resetHoverTimeoutId = 0;
+                        return GLib.SOURCE_REMOVE;
                     });
-                }
-
-                ret = Dash.Dash.prototype.handleDragOver?.call(this, source, actor, y, x, time);
-            } finally {
-                propertyInjections.destroy();
-            }
-
-            if (ret === DND.DragMotionResult.CONTINUE)
-                return ret;
-
-            if (this._dragPlaceholder) {
-                this._dragPlaceholder.child.set_width(this.iconSize / 2);
-                this._dragPlaceholder.child.set_height(this.iconSize);
-
-                let pos = this._dragPlaceholderPos;
-                if (this._isHorizontal &&
-                    Clutter.get_default_text_direction() === Clutter.TextDirection.RTL)
-                    pos = this._box.get_children().length - 1 - pos;
-
-                if (pos !== this._dragPlaceholderPos) {
-                    this._dragPlaceholderPos = pos;
-                    this._box.set_child_at_index(this._dragPlaceholder,
-                        this._dragPlaceholderPos);
-                }
+                GLib.Source.set_name_by_id(this._resetHoverTimeoutId, '[xdock] resetHover');
             }
         }
+    }
 
-        if (this._dragPlaceholder) {
-            // Ensure the next and previous icon are visible when moving the
-            // placeholder (we're assuming there's room for both of them)
-            const children = this._box.get_children();
-            if (this._dragPlaceholderPos > 0) {
-                ensureActorVisibleInScrollView(this._scrollView,
-                    children[this._dragPlaceholderPos - 1]);
-            }
+    // --- Drag & Drop (virtual dropGap spring, zero DragPlaceholderItem) ---
 
-            if (this._dragPlaceholderPos >= -1 &&
-                this._dragPlaceholderPos < children.length - 1) {
-                ensureActorVisibleInScrollView(this._scrollView,
-                    children[this._dragPlaceholderPos + 1]);
-            }
+    _installDragMonitor() {
+        if (this._dragMonitor)
+            return;
+        this._dragMonitor = {
+            dragMotion: this._onItemDragMotion.bind(this),
+        };
+        DND.addDragMonitor(this._dragMonitor);
+    }
+
+    _removeDragMonitor() {
+        if (!this._dragMonitor)
+            return;
+        DND.removeDragMonitor(this._dragMonitor);
+        this._dragMonitor = null;
+    }
+
+    _onItemDragBegin(_overview, source) {
+        const app = getAppFromSource(source);
+        const appId = app?.get_id() ?? '';
+        const favorites = AppFavorites.getAppFavorites().getFavorites();
+        const sourceFavIndex = app ? favorites.indexOf(app) : -1;
+        const isExternal = source instanceof AppLauncher.LauncherAppIcon ||
+            !this.getAppIcons().includes(source);
+
+        this._dragCancelled = false;
+        this._dragSourceFavIndex = sourceFavIndex;
+        this._iconDrop.cancel();
+        this._store.beginDrag({appId, sourceFavIndex, isExternal});
+        this._resetMagnifyActors();
+        this._installDragMonitor();
+    }
+
+    _onItemDragMotion(dragEvent) {
+        const app = getAppFromSource(dragEvent.source);
+        if (app == null)
+            return DND.DragMotionResult.CONTINUE;
+
+        const target = dragEvent.targetActor;
+        const overBox = Boolean(target && (target === this._box || this._box.contains(target)));
+        const showAppsHovered = Boolean(target && this._showAppsIcon.contains(target));
+
+        if ((!overBox || showAppsHovered) && this._store.dropGapIndex >= 0) {
+            this._store.clearDragHover(animationsEnabled());
+            this._applyStripLayout();
+            this._ensureStripTimeline();
         }
 
-        return ret;
+        this._showAppsIcon.setDragApp(showAppsHovered ? app : null);
+        return DND.DragMotionResult.CONTINUE;
+    }
+
+    _endItemDrag(cancelled) {
+        this._removeDragMonitor();
+        this._showAppsIcon.setDragApp(null);
+        this._dragSourceFavIndex = -1;
+        this._store.endDrag({cancelled, animate: animationsEnabled()});
+        this._applyStripLayout();
+        if (this._store.needsFrame())
+            this._ensureStripTimeline();
+        else if (this._store.holds.size === 0 && this._magnifyCursorTracker)
+            this._sampleMagnifyPointerNow();
+    }
+
+    _onItemDragCancelled() {
+        this._dragCancelled = true;
+        this._endItemDrag(true);
+    }
+
+    _onItemDragEnd() {
+        if (this._dragCancelled)
+            return;
+        this._endItemDrag(false);
+    }
+
+    _onWindowDragBegin() {
+        this.ease({
+            opacity: 128,
+            duration: OVERVIEW_ANIMATION_TIME / 2,
+            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+        });
+    }
+
+    _onWindowDragEnd() {
+        this.ease({
+            opacity: 255,
+            duration: OVERVIEW_ANIMATION_TIME / 2,
+            mode: Clutter.AnimationMode.EASE_IN_CUBIC,
+        });
+    }
+
+    _slotRestSize() {
+        const first = this._store.slots.find(s => s.kind !== SlotKind.SEPARATOR && !s.removing);
+        return first ? first.restSize + (first.marginStart ?? 0) + (first.marginEnd ?? 0) : this.iconSize;
+    }
+
+    _stripSpacing() {
+        if (!this._box.get_stage())
+            return 0;
+        return this._box.get_theme_node().get_length('spacing');
+    }
+
+    _isStripRtl() {
+        return this._isHorizontal &&
+            Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
+    }
+
+    handleDragOver(source, _actor, x, y, _time, {animate = animationsEnabled()} = {}) {
+        const app = getAppFromSource(source);
+        if (app == null || app.is_window_backed())
+            return DND.DragMotionResult.NO_DROP;
+        if (!global.settings.is_writable('favorite-apps'))
+            return DND.DragMotionResult.NO_DROP;
+
+        const appId = app.get_id();
+        const favorites = AppFavorites.getAppFavorites().getFavorites();
+        const sourceFavIndex = favorites.indexOf(app);
+
+        if (this._store.drag.kind !== 'dragging') {
+            this._dragCancelled = false;
+            this._store.beginDrag({
+                appId,
+                sourceFavIndex,
+                isExternal: source instanceof AppLauncher.LauncherAppIcon,
+            });
+            this._resetMagnifyActors();
+            this._installDragMonitor();
+        }
+
+        // DND transforms the pointer into this._box's local coordinates because
+        // this._box._delegate === this.
+        const localAxis = this._isHorizontal ? x : y;
+
+        const pos = this._store.updateDragHover({
+            pointerAxis: localAxis,
+            spacing: this._stripSpacing(),
+            rtl: this._isStripRtl(),
+            gapWidth: this._slotRestSize(),
+            animate,
+        });
+
+        this._applyStripLayout();
+        if (this._store.needsFrame())
+            this._ensureStripTimeline();
+
+        if (pos < 0)
+            return DND.DragMotionResult.CONTINUE;
+
+        // Keep adjacent icons visible when scrolling in fixed-icon-size mode.
+        if (Docking.DockManager.settings.iconSizeFixed) {
+            const {slots} = this._store;
+            if (pos > 0 && slots[pos - 1]?.meta?.actor)
+                ensureActorVisibleInScrollView(this._scrollView, slots[pos - 1].meta.actor);
+            if (pos < slots.length && slots[pos]?.meta?.actor)
+                ensureActorVisibleInScrollView(this._scrollView, slots[pos].meta.actor);
+        }
+
+        return DND.DragMotionResult.MOVE_DROP;
     }
 
     acceptDrop(source, actor, x, y, time) {
-        // A fast release can arrive before Shell's queued drag-hover has run
-        // after the launcher closes. Native acceptDrop reports success without
-        // pinning when there is no placeholder, so establish it at the actual
-        // drop coordinates first, through the ordinary native policy gates.
+        const app = getAppFromSource(source);
+        if (app == null || app.is_window_backed())
+            return false;
+        if (!global.settings.is_writable('favorite-apps'))
+            return false;
+
         const fromLauncher = source instanceof AppLauncher.LauncherAppIcon;
         if (fromLauncher)
-            this.handleDragOver(source, actor, x, y, time);
-        const hasSlot = !!this._dragPlaceholder;
-        const accepted = Dash.Dash.prototype.acceptDrop?.call(this, source, actor, x, y, time);
-        if (accepted && hasSlot && actor !== source) {
-            const id = source.app.get_id();
-            const getDestination = () => this.getAppIcons()
+            this.handleDragOver(source, actor, x, y, time, {animate: false});
+
+        const id = app.get_id();
+        const favorites = AppFavorites.getAppFavorites().getFavorites();
+        const sourceFavIndex = favorites.indexOf(app);
+        const srcIsFavorite = sourceFavIndex >= 0;
+
+        const {accepted, insertIndex} = this._store.commitDrop(id);
+        if (!accepted) {
+            if (fromLauncher)
+                source._launcher?.close({animate: false});
+            return true;
+        }
+
+        const favPos = srcIsFavorite && sourceFavIndex < insertIndex
+            ? insertIndex - 1 : insertIndex;
+
+        const laters = global.compositor.get_laters();
+        laters.add(Meta.LaterType.BEFORE_REDRAW, () => {
+            const appFavorites = AppFavorites.getAppFavorites();
+            if (srcIsFavorite)
+                appFavorites.moveFavoriteToPos(id, favPos);
+            else
+                appFavorites.addFavoriteAtPos(id, favPos);
+            return GLib.SOURCE_REMOVE;
+        });
+
+        let startedDropAnim = false;
+        if (actor !== source) {
+            const findDropSource = () => this.getAppIcons()
                 .find(icon => icon.app.get_id() === id)?.getDragActorSource();
+            // Wait until reconcileSlots() consumes the virtual drop gap so a
+            // reordered icon does not glide toward its pre-drop slot before
+            // the deferred favorites redisplay moves it.
+            const getDestination = () => this._store.dropGapIndex >= 0
+                ? null : findDropSource();
             if (this._iconDrop.start(actor, getDestination, {
                 onStopped: () => {
                     this._dropAppId = null;
+                    this._store.finishLanding();
                     this.releaseMagnify(this._iconDrop);
                 },
             })) {
+                startedDropAnim = true;
                 this._dropAppId = id;
                 this.holdMagnify(this._iconDrop);
-                const destination = getDestination();
+                const destination = findDropSource();
                 if (destination)
                     this._iconDrop.blendDockIcon(destination);
             }
         }
-        // A release can also beat the launcher's queued close. The source tree
-        // remains alive until Shell finishes the drag, just as on handoff.
-        if (accepted && fromLauncher)
+        if (!startedDropAnim) {
+            this._dropAppId = id;
+            // Without animations the favorites redisplay runs a frame after
+            // the move above.
+            // Closing the gap before it adds the icon would shrink the strip
+            // for a frame, so wait until reconcileSlots() takes the gap over.
+            let framesLeft = 10;
+            const finish = () => {
+                if (this._store.dropGapIndex >= 0 && framesLeft-- > 0) {
+                    laters.add(Meta.LaterType.BEFORE_REDRAW, finish);
+                    return GLib.SOURCE_REMOVE;
+                }
+                this._dropAppId = null;
+                this._store.finishLanding();
+                if (this._store.holds.size === 0 && this._magnifyCursorTracker)
+                    this._sampleMagnifyPointerNow();
+                return GLib.SOURCE_REMOVE;
+            };
+            laters.add(Meta.LaterType.BEFORE_REDRAW, finish);
+        }
+
+        if (fromLauncher)
             source._launcher?.close({animate: false});
-        return accepted;
+        return true;
     }
+
+    // --- Magnification & Unified Frame Clock ---
 
     setMagnifyVisible(visible) {
         this._magnifyVisible = visible;
@@ -639,19 +997,26 @@ export const DockDash = GObject.registerClass({
     }
 
     invalidateMagnifyGeometry() {
-        this._rebaseMagnify();
+        this._restOriginValid = false;
+        if (!this._magnifyCursorTracker || this._store.holds.size > 0)
+            return;
+        if (this._store.influence.value > 0) {
+            this._captureRestAnchor();
+            this._magnifyStageX = NaN;
+            this._magnifyStageY = NaN;
+            this._magnifyOnPointer();
+        }
+    }
+
+    _isMagnifyEnabled() {
+        const {settings} = Docking.DockManager;
+        return this._magnifyVisible && this.mapped &&
+            settings.magnifyIcons && !settings.iconSizeFixed;
     }
 
     _syncMagnify() {
-        const {settings} = Docking.DockManager;
-        // A scrolling dock (fixed icon size) would fight its own scrollbar:
-        // growing an item moves the content under the pointer.
-        const enabled = this._magnifyVisible && this.mapped &&
-            settings.magnifyIcons && !settings.iconSizeFixed;
+        const enabled = this._isMagnifyEnabled();
         if (enabled && !this._magnifyCursorTracker) {
-            // Mutter reports core pointer motion here even over Wayland
-            // clients, which can consume it before Clutter actors see it.
-            // The enlarged clone stays non-reactive outside the dock.
             const tracker = global.backend.get_cursor_tracker();
             this._magnifyCursorId = tracker.connect('position-invalidated', () =>
                 this._magnifyOnPointer());
@@ -670,46 +1035,48 @@ export const DockDash = GObject.registerClass({
         this._magnifyCursorId = 0;
     }
 
-    _resetMagnify() {
-        const wasActive = this._magnifyInfluence > 0 || this._magnifyTimeline?.is_playing();
-        this._magnifyRebasePending = false;
-        this._cancelMagnifyLayout();
-        this._magnifyTimeline?.stop();
-        this._magnifyRest = null;
-        this._magnifyRebasing = false;
-        this._magnifyInfluence = 0;
-        this._magnifyPointer = null;
+    _resetMagnifyActors() {
+        this._restOriginValid = false;
         this._magnifyStageX = NaN;
         this._magnifyStageY = NaN;
-        for (const child of this._box.get_children()) {
-            child.setMagnifyTranslation?.(0);
-            if (wasActive) {
-                child.setMagnifyScale?.(1);
-                child.child?.updateIconGeometry?.();
+        for (const slot of this._store.slots) {
+            const actor = slot.meta?.actor;
+            if (!actor)
+                continue;
+            actor.setMagnifyTranslation?.(0);
+            if (actor._magnifyScale !== undefined && actor._magnifyScale !== 1) {
+                actor.setMagnifyScale(1);
+                actor.child?.updateIconGeometry?.();
             }
         }
+        this._applyStripLayout();
     }
 
-    // Holds the row exactly as it is painted, including part-way through an
-    // approach: the frame clock stops, and pointer samples are ignored until
-    // the last hold is released.
+    _resetMagnify() {
+        this._stripStartedAt = 0;
+        this._stripTimeline?.stop();
+        this._store.resetMagnify();
+        this._resetMagnifyActors();
+    }
+
     /**
-     * Hold the row exactly as it is painted, including part-way through an
-     * approach: the frame clock stops and pointer samples are ignored until
-     * every hold is released.
+     * Hold the row exactly as it is painted while a menu, launcher, or drop
+     * flight is active.
      *
-     * @param {*} reason identifies the hold, such as the popup that took it
+     * @param {*} reason identifies the hold
      */
     holdMagnify(reason) {
         this._magnifyReleases.get(reason)?.();
-        this._magnifyFreezes.add(reason);
-        this._magnifyTimeline?.stop();
+        this._store.holdMagnify(reason);
+        if (!this._store.needsFrame()) {
+            this._stripStartedAt = 0;
+            this._stripTimeline?.stop();
+        }
     }
 
     /**
-     * Release a hold once `popups` have finished hiding. A popup is anchored
-     * to the dock, so a row easing back under one that is still fading out
-     * would carry it along, and it shakes as it tries to follow.
+     * Release a hold once `popups` have finished hiding so a fading popup
+     * anchored to the dock does not drift as the row eases back.
      *
      * @param {*} reason the hold to release
      * @param {Clutter.Actor[]} popups actors that may still be closing
@@ -742,71 +1109,17 @@ export const DockDash = GObject.registerClass({
     }
 
     _releaseMagnify(reason) {
-        if (!this._magnifyFreezes.delete(reason) || this._magnifyFreezes.size)
+        if (!this._store.releaseMagnify(reason))
             return;
-        if (this._magnifyRebasePending) {
-            this._magnifyRebasePending = false;
-            this._rebaseMagnify();
-            return;
-        }
-        // The pointer may not move again; sample where it is now. A dock
-        // that hid meanwhile has already released the cursor.
         if (!this._magnifyCursorTracker)
             return;
+        this._sampleMagnifyPointerNow();
+    }
+
+    _sampleMagnifyPointerNow() {
         this._magnifyStageX = NaN;
         this._magnifyStageY = NaN;
         this._magnifyOnPointer();
-    }
-
-    _rebaseMagnify() {
-        // A held, magnified row keeps its snapshot until it is released:
-        // dropping it here would leave the icons magnified with nothing to
-        // ease them back.
-        if (this._magnifyFreezes.size && !this._magnifyFreezes.has('drag') &&
-            this._magnifyInfluence > 0) {
-            this._magnifyRebasePending = true;
-            return;
-        }
-        if (!this._magnifyCursorTracker || this._magnifyFreezes.size) {
-            this._magnifyRest = null;
-            return;
-        }
-
-        // Ease the live icons back before measuring the changed row. A
-        // snapshot taken while they are still enlarged would count growth
-        // as resting space and make the row jump on subsequent motion.
-        if (this._magnifyInfluence > 0) {
-            this._magnifyRebasing = true;
-            this._startMagnifyTimeline();
-        } else if (!this._magnifyLayoutId) {
-            this._resetMagnify();
-            this._resumeMagnifyAfterLayout();
-        }
-    }
-
-    _resumeMagnifyAfterLayout() {
-        // The box can keep the same allocation when a child changes. Wait
-        // for layout and sample the pointer even if it hasn't moved.
-        this._magnifyLayoutId = global.stage.connect('after-paint', () => {
-            if (!this._box.has_allocation() ||
-                (this._showAppsIcon.visible &&
-                    (this._showAppsIcon.get_transition('scale-x') ||
-                     this._showAppsIcon.get_transition('scale-y'))) ||
-                this._box.get_children().some(child => child.visible && child.setMagnifyScale &&
-                    (!child.has_allocation() || child.animatingOut ||
-                     child.get_transition('scale-x') || child.get_transition('scale-y'))))
-                return;
-            this._cancelMagnifyLayout();
-            this._magnifyOnPointer();
-        });
-        this.queue_redraw();
-    }
-
-    _cancelMagnifyLayout() {
-        if (this._magnifyLayoutId) {
-            global.stage.disconnect(this._magnifyLayoutId);
-            this._magnifyLayoutId = 0;
-        }
     }
 
     get _magnifyLimit() {
@@ -814,182 +1127,15 @@ export const DockDash = GObject.registerClass({
         return limit > 0 ? limit : Infinity;
     }
 
-    _magnifyOnPointer() {
-        if (this._magnifyFreezes.size || this._magnifyLayoutId)
-            return;
-        const [x, y] = global.get_pointer();
-        if (x === this._magnifyStageX && y === this._magnifyStageY)
-            return;
-
-        if (this._magnifyInfluence === 0 && !this._magnifyTimeline?.is_playing()) {
-            this._magnifyRest ??= this._captureMagnifyRest();
-            if (!this._magnifyRest ||
-                this._magnifyLimit - this._magnifyRest.outside <= this._magnifyRest.total ||
-                !this._isMagnifyHit(x, y, this._magnifyRest))
-                return;
-        }
-
-        this._magnifyStageX = x;
-        this._magnifyStageY = y;
-        this._startMagnifyTimeline();
-    }
-
-    _startMagnifyTimeline() {
-        if (this._magnifyTimeline?.is_playing())
-            return;
-        if (!this._magnifyTimeline) {
-            this._magnifyTimeline = new Clutter.Timeline({
-                actor: this, duration: 1000, repeat_count: -1,
-            });
-            this._magnifyTimeline.connectObject('new-frame', timeline => {
-                // Clutter reports zero on the first frame. Count the time
-                // since the motion arrived so it can affect that frame too.
-                const elapsed = this._magnifyStartedAt
-                    ? (GLib.get_monotonic_time() - this._magnifyStartedAt) / 1000
-                    : timeline.get_delta();
-                this._magnifyStartedAt = 0;
-                const dtMs = Math.min(Math.max(1, elapsed), 100);
-                if (!this._magnifyStep(dtMs))
-                    timeline.stop();
-            }, this);
-        }
-        this._magnifyStartedAt = GLib.get_monotonic_time();
-        this._magnifyTimeline.start();
-    }
-
-    _isMagnifyHit(x, y, rest) {
-        const axis = this._isHorizontal ? x : y;
-        const across = this._isHorizontal ? y : x;
-        return axis >= rest.axisStart - rest.pitch / 2 &&
-            axis <= rest.axisStart + rest.total + rest.pitch / 2 &&
-            across >= rest.acrossStart - rest.acrossOverflow &&
-            across <= rest.acrossStart + rest.acrossSize + rest.acrossOverflow;
-    }
-
-    // Runs once per compositor frame while approaching a new target. The
-    // timeline stops after settling, even with the pointer still on the dock.
-    _magnifyStep(dtMs) {
-        const rest = this._magnifyRest;
-        if (!rest)
-            return false;
-
+    _getStripAnchor() {
         const {settings} = Docking.DockManager;
-        const duration = animationsEnabled() ? settings.magnifyDuration : 0;
-        const x = this._magnifyStageX;
-        const y = this._magnifyStageY;
-        const axis = this._isHorizontal ? x : y;
-        const rebasing = this._magnifyRebasing;
-        const inside = !rebasing && this._isMagnifyHit(x, y, rest);
-
-        const previousInfluence = this._magnifyInfluence;
-        this._magnifyInfluence = Motion.planMagnifyApproach(
-            this._magnifyInfluence, inside ? 1 : 0, duration, dtMs);
-        if (inside) {
-            const target = axis - rest.axisStart;
-            this._magnifyPointer = this._magnifyPointer === null
-                ? target
-                : Motion.planMagnifyApproach(this._magnifyPointer, target, duration, dtMs, 0.125);
-        }
-        if (this._magnifyInfluence === 0) {
-            this._resetMagnify();
-            if (rebasing)
-                this._resumeMagnifyAfterLayout();
-            return false;
-        }
-
-        const scales = Motion.planMagnification({
-            centers: rest.centers,
-            itemSize: rest.pitch,
-            sizes: rest.sizes,
-            pointer: this._magnifyPointer,
-            influence: this._magnifyInfluence,
-            maxScale: settings.magnifyMaxScale,
-            rangeFactor: settings.magnifyRangeFactor,
-            maxTotal: this._magnifyLimit - rest.outside,
-            restTotal: rest.total,
-        }, rest.scales);
-        // Removed actors can still be in the snapshot during the fade.
-        const liveItems = rebasing ? new Set(this._box.get_children()) : null;
-        rest.items.forEach((item, i) => {
-            const scale = scales[i];
-            if (liveItems && !liveItems.has(item))
-                return;
-            // If membership changed, the old row no longer has a shared
-            // center. Ease its remaining corrections away with the growth.
-            if (rebasing && previousInfluence > 0) {
-                const translation = this._isHorizontal ? item.translation_x : item.translation_y;
-                item.setMagnifyTranslation(translation * this._magnifyInfluence / previousInfluence);
-            }
-            if (scale > 1 || item._magnifyScale !== 1)
-                item.setMagnifyScale(scale);
-        });
-        return this._magnifyInfluence !== (inside ? 1 : 0) ||
-            (inside && this._magnifyPointer !== axis - rest.axisStart);
-    }
-
-    _syncMagnifyLayout() {
-        const rest = this._magnifyRest;
-        if (!rest || this._magnifyInfluence === 0)
-            return;
-
-        let liveCount = 0;
-        for (const item of this._box.get_children()) {
-            if (!item.visible || !item.setMagnifyScale)
-                continue;
-            if (!rest.members.has(item))
-                return;
-            liveCount++;
-        }
-        if (liveCount !== rest.items.length)
-            return;
-
-        // BoxLayout rounds widths and each following position to whole
-        // pixels. Keep its input allocations, then correct the complete
-        // item to the continuous center, including the running indicator.
-        Motion.planMagnifyOffsets(rest.sizes, rest.scales, rest.order,
-            rest.anchor, rest.offsets);
-        for (const index of rest.order) {
-            const item = rest.items[index];
-            const target = rest.axisStart + rest.centers[index] + rest.offsets[index];
-            const current = item.getMagnifyAxisCenter();
-            const previous = this._isHorizontal ? item.translation_x : item.translation_y;
-            item.setMagnifyTranslation(previous + target - current);
-        }
-    }
-
-    _captureMagnifyRest() {
-        const items = this._box.get_children().filter(c => c.setMagnifyScale && c.visible);
-        if (!items.length || !this._box.get_stage())
-            return null;
-
-        const boxes = items.map(item => item.get_allocation_box());
-        const sizes = boxes.map(box => {
-            return this._isHorizontal ? box.get_width() : box.get_height();
-        });
-        const contentStart = Math.min(...boxes.map(box => this._isHorizontal ? box.x1 : box.y1));
-        const contentEnd = Math.max(...boxes.map(box => this._isHorizontal ? box.x2 : box.y2));
-        const total = contentEnd - contentStart;
-        const axisCenters = items.map(item => item.getMagnifyAxisCenter());
-        const pitch = axisCenters.length > 1
-            ? Math.abs(axisCenters.at(-1) - axisCenters[0]) / (axisCenters.length - 1)
-            : sizes[0];
-        if (!(pitch > 0))
-            return null;
-
-        const [boxW, boxH] = this._box.get_transformed_size();
-        // Allocation getters may finish a pending layout. Read the stage
-        // origin afterwards so all parts of the snapshot use that layout.
-        const [stageX, stageY] = this._box.get_transformed_position();
-        const {settings} = Docking.DockManager;
-        const axisStart = (this._isHorizontal ? stageX : stageY) + contentStart;
-        const centers = axisCenters.map(center => center - axisStart);
-        const order = centers.map((_center, index) => index)
-            .sort((a, b) => centers[a] - centers[b]);
         const anchoredAtStart = settings.dockExtended && !settings.alwaysCenterIcons;
-        const rtl = this._isHorizontal &&
-            Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
-        // Bypass the extended dock's explicit size to measure the resting
-        // content, including Show Apps and the surrounding theme padding.
+        return anchoredAtStart ? Number(this._isStripRtl()) : 0.5;
+    }
+
+    _measureOutsideSize(restTotal) {
+        if (!this._dashContainer.get_stage())
+            return 0;
         const layout = this._dashContainer.get_layout_manager();
         const node = this._dashContainer.get_theme_node();
         let [minimum, natural] = this._isHorizontal
@@ -998,51 +1144,261 @@ export const DockDash = GObject.registerClass({
         [minimum, natural] = this._isHorizontal
             ? node.adjust_preferred_width(minimum, natural)
             : node.adjust_preferred_height(minimum, natural);
+        const liveTotal = this._currentLayout?.liveTotal ?? restTotal;
+        return Math.max(0, natural - liveTotal);
+    }
+
+    _captureRestAnchor() {
+        if (!this._box.get_stage() || !this._store.slots.length)
+            return false;
+
+        if (this._store.influence.value === 0) {
+            this._refreshSlotRestSizes();
+            this._applyStripLayout();
+        }
+
+        // Allocation getter finishes any pending layout so stage origin is
+        // read from the same completed layout pass.
+        this._box.get_allocation_box();
+        const [boxW, boxH] = this._box.get_transformed_size();
+        const [stageX, stageY] = this._box.get_transformed_position();
+        const layout = this._ensureStripLayout();
+        if (!(layout.pitch > 0))
+            return false;
+
+        const anchor = this._getStripAnchor();
+        const currentStart = this._isHorizontal ? stageX : stageY;
+        const candidateOrigin = currentStart + layout.growth * anchor;
+        const keepSubpixelOrigin = this._store.influence.value > 0 &&
+            Number.isFinite(this._anchorOrigin) &&
+            Math.abs(candidateOrigin - this._liveRestOrigin(layout)) <= 1;
+        if (!keepSubpixelOrigin) {
+            this._anchorOrigin = candidateOrigin;
+            this._anchorRestTotal = layout.restTotal;
+        }
+        this._anchorAcrossStart = this._isHorizontal ? stageY : stageX;
+        this._anchorAcrossSize = this._isHorizontal ? boxH : boxW;
+        this._anchorOutside = this._measureOutsideSize(layout.restTotal);
+        this._anchorPitch = layout.pitch;
+        this._restOriginValid = true;
+        return true;
+    }
+
+    _liveRestOrigin(layout) {
+        if (!this._restOriginValid) {
+            const [stageX, stageY] = this._box.get_transformed_position();
+            return (this._isHorizontal ? stageX : stageY) + layout.growth * this._getStripAnchor();
+        }
+        return this._anchorOrigin -
+            (layout.restTotal - this._anchorRestTotal) * this._getStripAnchor();
+    }
+
+    _isMagnifyHit(x, y, layout) {
+        const {settings} = Docking.DockManager;
+        const restStart = this._liveRestOrigin(layout);
+        const pitch = layout.pitch || this._anchorPitch;
         const acrossOverflow = pitch * Math.max(0, settings.magnifyMaxScale - 1);
-        return {
-            items,
-            members: new Set(items),
-            centers,
-            sizes,
-            order,
-            anchor: anchoredAtStart ? Number(rtl) : 0.5,
-            offsets: new Array(items.length),
-            outside: Math.max(0, natural - total),
-            scales: new Array(items.length),
-            pitch,
-            total,
-            axisStart,
-            acrossStart: this._isHorizontal ? stageY : stageX,
-            acrossSize: this._isHorizontal ? boxH : boxW,
-            // A magnified icon overflows the dock towards the screen
-            // interior; the pointer standing on that overflow is still
-            // "on the dock" or magnification collapses under it.
-            acrossOverflow,
-        };
+        const axis = this._isHorizontal ? x : y;
+        const across = this._isHorizontal ? y : x;
+        return axis >= restStart - pitch / 2 &&
+            axis <= restStart + layout.restTotal + pitch / 2 &&
+            across >= this._anchorAcrossStart - acrossOverflow &&
+            across <= this._anchorAcrossStart + this._anchorAcrossSize + acrossOverflow;
     }
 
-    _onWindowDragBegin(...args) {
-        return Dash.Dash.prototype._onWindowDragBegin?.call(this, ...args);
+    _magnifyOnPointer() {
+        if (!this._isMagnifyEnabled() || this._store.holds.size > 0)
+            return;
+
+        const [x, y] = global.get_pointer();
+        if (x === this._magnifyStageX && y === this._magnifyStageY)
+            return;
+
+        if (!this._restOriginValid && !this._captureRestAnchor())
+            return;
+
+        const layout = this._ensureStripLayout();
+        const maxStripTotal = this._magnifyLimit - this._anchorOutside;
+        const inside = maxStripTotal > layout.restTotal && this._isMagnifyHit(x, y, layout);
+
+        if (!inside && this._store.influence.value === 0 && !this._stripTimeline?.is_playing())
+            return;
+
+        this._magnifyStageX = x;
+        this._magnifyStageY = y;
+
+        const axis = this._isHorizontal ? x : y;
+        const restStart = this._liveRestOrigin(layout);
+        this._store.setPointer(inside, axis - restStart);
+        this._magnifyTimelineActivated = true;
+        this._ensureStripTimeline();
     }
 
-    _onWindowDragEnd(...args) {
-        return Dash.Dash.prototype._onWindowDragEnd?.call(this, ...args);
+    _ensureStripTimeline() {
+        if (this._stripTimeline?.is_playing())
+            return;
+        if (!this._stripTimeline) {
+            this._stripTimeline = new Clutter.Timeline({
+                actor: this, duration: 1000, repeat_count: -1,
+            });
+            this._stripTimeline.connectObject('new-frame', timeline => {
+                const now = GLib.get_monotonic_time();
+                const slowDown = St.Settings.get().slow_down_factor || 1;
+                const elapsed = this._stripStartedAt
+                    ? (now - this._stripStartedAt) / 1000 / slowDown
+                    : timeline.get_delta();
+                this._stripStartedAt = now;
+                const dtMs = Math.min(Math.max(1, elapsed), 100);
+                if (!this._stepStrip(dtMs)) {
+                    this._stripStartedAt = 0;
+                    timeline.stop();
+                }
+            }, this);
+        }
+        this._stripStartedAt = GLib.get_monotonic_time();
+        this._stripTimeline.start();
     }
+
+    _stepStrip(dtMs) {
+        const {settings} = Docking.DockManager;
+        const animOn = animationsEnabled();
+        const magnifyDurationMs = animOn ? settings.magnifyDuration : 0;
+        const slotDurationMs = animOn ? DASH_ANIMATION_TIME : 0;
+
+        // Refresh pointer target relative to current restOrigin in case slot
+        // presence smoothly changed restTotal while stationary.
+        if (this._store.holds.size === 0 && this._isMagnifyEnabled() && this._restOriginValid &&
+            Number.isFinite(this._magnifyStageX) && Number.isFinite(this._magnifyStageY)) {
+            const layout = this._ensureStripLayout();
+            const inside = this._isMagnifyHit(this._magnifyStageX, this._magnifyStageY, layout);
+            const axis = this._isHorizontal ? this._magnifyStageX : this._magnifyStageY;
+            this._store.setPointer(inside, axis - this._liveRestOrigin(layout));
+        }
+
+        const wasSettlingDrag = this._store.drag.kind === 'settling';
+        const {active, pruned} = this._store.step({
+            dtMs,
+            magnifyDurationMs,
+            slotDurationMs,
+        });
+
+        for (const slot of pruned)
+            slot.meta?.actor?.destroy();
+
+        this._applyStripLayout();
+
+        // When a cancelled drag finishes closing its virtual gap, sample the
+        // pointer only after the zero-gap layout has been applied so the fresh
+        // anchor reads the true resting width and stage origin.
+        if (wasSettlingDrag && this._store.drag.kind === 'idle' &&
+            this._store.holds.size === 0 && this._isMagnifyEnabled()) {
+            this._restOriginValid = false;
+            this._sampleMagnifyPointerNow();
+        }
+
+        const stillActive = active || this._store.needsFrame();
+
+        // When magnification finishes returning to 0, clear translations and
+        // update window minimize icon geometries cleanly.
+        if (!stillActive && this._store.influence.value === 0) {
+            for (const slot of this._store.slots) {
+                const actor = slot.meta?.actor;
+                if (!actor)
+                    continue;
+                actor.setMagnifyTranslation?.(0);
+                actor.setMagnifyScale?.(1);
+                actor.child?.updateIconGeometry?.();
+            }
+            this._restOriginValid = false;
+        }
+
+        return stillActive;
+    }
+
+    _computeCurrentLayout() {
+        const {settings} = Docking.DockManager;
+        const maxStripTotal = this._restOriginValid
+            ? this._magnifyLimit - this._anchorOutside
+            : this._magnifyLimit;
+        return this._store.computeLayout({
+            spacing: this._stripSpacing(),
+            rtl: this._isStripRtl(),
+            anchor: this._getStripAnchor(),
+            maxTotal: maxStripTotal,
+            magnifyEnabled: this._isMagnifyEnabled(),
+            maxScale: settings.magnifyMaxScale,
+            rangeFactor: settings.magnifyRangeFactor,
+        });
+    }
+
+    _ensureStripLayout() {
+        this._currentLayout ??= this._computeCurrentLayout();
+        return this._currentLayout;
+    }
+
+    _getPreferredStripAxisLength() {
+        const layout = this._ensureStripLayout();
+        return layout.liveTotal;
+    }
+
+    _applyStripLayout() {
+        const layout = this._computeCurrentLayout();
+        this._currentLayout = layout;
+
+        for (let i = 0; i < this._store.slots.length; i++) {
+            const slot = this._store.slots[i];
+            const item = layout.items[i];
+            const actor = slot.meta?.actor;
+            if (!actor || !item)
+                continue;
+            actor.setStripPresence?.(item.presence);
+            actor.setMagnifyScale?.(item.scale);
+        }
+
+        const roundedTotal = Math.ceil(layout.liveTotal);
+        if (roundedTotal !== this._lastStepLayoutWidth || layout.growth > 0 ||
+            this._store.dropGapWidth.value > 0 ||
+            this._store.slots.some(s => s.presence.value < 1)) {
+            this._lastStepLayoutWidth = roundedTotal;
+            this._box.queue_relayout();
+        }
+        return layout;
+    }
+
+    _syncStripSubpixels(layout, _box, _baseOffset) {
+        if (!layout || (this._store.influence.value === 0 && !this._stripTimeline?.is_playing())) {
+            for (const slot of this._store.slots)
+                slot.meta?.actor?.setMagnifyTranslation?.(0);
+            return;
+        }
+
+        const restStart = this._liveRestOrigin(layout);
+        for (let i = 0; i < this._store.slots.length; i++) {
+            const slot = this._store.slots[i];
+            const item = layout.items[i];
+            const actor = slot.meta?.actor;
+            if (!actor || !actor.visible || !actor.setMagnifyTranslation || !item)
+                continue;
+            const target = restStart + item.restCenter + item.offset;
+            const current = actor.getMagnifyAxisCenter();
+            const previous = this._isHorizontal ? actor.translation_x : actor.translation_y;
+            actor.setMagnifyTranslation(previous + target - current);
+        }
+    }
+
+    // --- Scroll, Visibility & Icon Construction ---
 
     _onScrollEvent(actor, event) {
-        // If scroll is not used because the icon is resized, let the scroll event propagate.
         if (!Docking.DockManager.settings.iconSizeFixed)
             return Clutter.EVENT_PROPAGATE;
 
-        // reset timeout to avid conflicts with the mousehover event
         this._ensureItemVisibility(null);
 
-        // Skip to avoid double events mouse
         if (event.get_scroll_direction() !== Clutter.ScrollDirection.SMOOTH)
             return Clutter.EVENT_STOP;
 
-
-        let adjustment, delta = 0;
+        let adjustment;
+        let delta = 0;
 
         if (this._isHorizontal) {
             adjustment = this._scrollView.get_hadjustment
@@ -1063,8 +1419,6 @@ export const DockDash = GObject.registerClass({
             delta = dy * increment;
 
         const value = adjustment.get_value();
-
-        // TODO: Remove this if possible.
         if (Number.isNaN(value))
             adjustment.set_value(delta);
         else
@@ -1074,9 +1428,6 @@ export const DockDash = GObject.registerClass({
     }
 
     _ensureItemVisibility(actor) {
-        // Clear any pending timeout and its actor 'destroy' handler first, so the
-        // handler isn't leaked on the hover-out path or orphaned when a new hover
-        // replaces a still-pending one.
         if (this._ensureActorVisibilityTimeoutId) {
             GLib.source_remove(this._ensureActorVisibilityTimeoutId);
             this._ensureActorVisibilityTimeoutId = 0;
@@ -1117,11 +1468,11 @@ export const DockDash = GObject.registerClass({
             });
         }
 
+        const item = new DockDashItemContainer(this._position);
         appIcon.connectObject('menu-state-changed', (_, opened) => {
             this._itemMenuStateChanged(item, opened);
         }, this);
 
-        const item = new DockDashItemContainer(this._position);
         item.setChild(appIcon);
 
         appIcon.connectObject('notify::hover', a => this._ensureItemVisibility(a), this);
@@ -1131,9 +1482,6 @@ export const DockDash = GObject.registerClass({
 
         appIcon.connectObject('key-focus-in', actor => {
             const [xShift, yShift] = ensureActorVisibleInScrollView(this._scrollView, actor);
-
-            // This signal is triggered also by mouse click. The popup menu is opened at the original
-            // coordinates. Thus correct for the shift which is going to be applied to the scrollview.
             if (appIcon._menu) {
                 appIcon._menu._boxPointer.xOffset = -xShift;
                 appIcon._menu._boxPointer.yOffset = -yShift;
@@ -1154,8 +1502,6 @@ export const DockDash = GObject.registerClass({
             }
         }, this);
 
-        // Override default AppIcon label_actor, now the
-        // accessible_name is set at DashItemContainer.setLabelText
         appIcon.label_actor = null;
         item.setLabelText(app.get_name());
 
@@ -1163,7 +1509,7 @@ export const DockDash = GObject.registerClass({
         this._hookUpLabel(item, appIcon);
 
         const updateGeometryIfSettled = () => {
-            if (this._magnifyInfluence > 0 || this._magnifyTimeline?.is_playing())
+            if (this.isMagnifying)
                 return;
             appIcon.updateIconGeometry();
         };
@@ -1171,7 +1517,56 @@ export const DockDash = GObject.registerClass({
             'notify::translation-x', updateGeometryIfSettled,
             'notify::translation-y', updateGeometryIfSettled, appIcon);
 
+        const refreshMetrics = () => this._onSlotStyleChanged(item);
+        item.connectObject('style-changed', refreshMetrics, this);
+        appIcon.connectObject('style-changed', refreshMetrics, this);
+
         return item;
+    }
+
+    _onSlotStyleChanged(actor) {
+        if (!actor || actor._itemDestroyed || !actor.get_stage())
+            return;
+        const slot = this._store.slots.find(s => s.meta?.actor === actor);
+        if (!slot)
+            return;
+        const m = this._measureActorRestSize(actor, false);
+        if (m.restSize === slot.restSize &&
+            m.marginStart === slot.marginStart &&
+            m.marginEnd === slot.marginEnd)
+            return;
+        slot.restSize = m.restSize;
+        slot.marginStart = m.marginStart;
+        slot.marginEnd = m.marginEnd;
+        if (this._store.influence.value === 0 && !this._stripTimeline?.is_playing())
+            this._restOriginValid = false;
+        this._applyStripLayout();
+    }
+
+    _measureActorRestSize(actor, ensureStyle = true) {
+        if (!actor || !actor.get_stage())
+            return {restSize: this.iconSize, marginStart: 0, marginEnd: 0};
+        if (actor.getRestAxisMetrics) {
+            const metrics = actor.getRestAxisMetrics(this._isHorizontal, ensureStyle);
+            return {
+                restSize: metrics.restSize > 0 ? metrics.restSize : this.iconSize,
+                marginStart: metrics.marginStart,
+                marginEnd: metrics.marginEnd,
+            };
+        }
+        if (ensureStyle)
+            actor.ensure_style?.();
+        const marginStart = this._isHorizontal ? actor.margin_left : actor.margin_top;
+        const marginEnd = this._isHorizontal ? actor.margin_right : actor.margin_bottom;
+        const [, nat] = this._isHorizontal
+            ? actor.get_preferred_width(-1)
+            : actor.get_preferred_height(-1);
+        const content = nat - marginStart - marginEnd;
+        return {
+            restSize: content > 0 ? content : this.iconSize,
+            marginStart: marginStart > 0 ? marginStart : 0,
+            marginEnd: marginEnd > 0 ? marginEnd : 0,
+        };
     }
 
     _requireVisibility() {
@@ -1184,70 +1579,48 @@ export const DockDash = GObject.registerClass({
             DASH_VISIBILITY_TIMEOUT, () => {
                 this._requiresVisibilityTimeout = 0;
                 this.requiresVisibility = false;
+                return GLib.SOURCE_REMOVE;
             });
     }
 
-    /**
-     * Return an array with the "proper" appIcons currently in the dash
-     */
     getAppIcons() {
-        // Only consider children which are "proper"
-        // icons (i.e. ignoring drag placeholders) and which are not
-        // animating out (which means they will be destroyed at the end of
-        // the animation)
-        const iconChildren = this._box.get_children().filter(actor => {
-            return actor.child &&
-                   !!actor.child.icon &&
-                   !actor.animatingOut;
-        });
-
-        const appIcons = iconChildren.map(actor => {
-            return actor.child;
-        });
-
+        const appIcons = [];
+        for (const slot of this._store.slots) {
+            if (slot.removing || slot.kind === SlotKind.SEPARATOR)
+                continue;
+            const actor = slot.meta?.actor;
+            if (actor?.child?.icon)
+                appIcons.push(actor.child);
+        }
         return appIcons;
     }
 
     _itemMenuStateChanged(item, opened) {
-        Dash.Dash.prototype._itemMenuStateChanged?.call(this, item, opened);
-
         if (opened) {
+            item.hideLabel?.();
             this.holdMagnify(item);
+            this.emit('menu-opened');
         } else {
             const icon = item.child;
             this.releaseMagnify(item,
                 [item._menu?.actor, icon?._menu?.actor, icon?._previewMenu?.actor]);
-        }
-
-        if (opened) {
-            this.emit('menu-opened');
-        } else {
-            // I want to listen from outside when a menu is closed. I used to
-            // add a custom signal to the appIcon, since gnome 3.8 the signal
-            // calling this callback was added upstream.
             this.emit('menu-closed');
         }
     }
 
     _adjustIconSize() {
-        // For the icon size, we only consider children which are "proper"
-        // icons (i.e. ignoring drag placeholders) and which are not
-        // animating out (which means they will be destroyed at the end of
-        // the animation)
-        const iconChildren = this._box.get_children().filter(actor => {
-            return actor.child &&
-                   actor.child._delegate &&
-                   actor.child._delegate.icon &&
-                   !actor.animatingOut;
-        });
-
+        const iconChildren = [];
+        for (const slot of this._store.slots) {
+            if (slot.removing || slot.kind === SlotKind.SEPARATOR)
+                continue;
+            const actor = slot.meta?.actor;
+            if (actor?.child?._delegate?.icon)
+                iconChildren.push(actor);
+        }
         iconChildren.push(this._showAppsIcon);
 
         if (this._maxWidth === -1 && this._maxHeight === -1)
             return;
-
-        // Check if the container is present in the stage. This avoids critical
-        // errors when unlocking the screen
         if (!this._container.get_stage())
             return;
 
@@ -1255,26 +1628,19 @@ export const DockDash = GObject.registerClass({
         const maxAllocation = new Clutter.ActorBox({
             x1: 0,
             y1: 0,
-            x2: this._isHorizontal ? this._maxWidth : 42 /* whatever */,
+            x2: this._isHorizontal ? this._maxWidth : 42,
             y2: this._isHorizontal ? 42 : this._maxHeight,
         });
         const maxContent = themeNode.get_content_box(maxAllocation);
-        let availSpace;
-        if (this._isHorizontal)
-            availSpace = maxContent.get_width();
-        else
-            availSpace = maxContent.get_height();
+        let availSpace = this._isHorizontal
+            ? maxContent.get_width() : maxContent.get_height();
 
         const spacing = themeNode.get_length('spacing');
-
         const [{child: firstButton}] = iconChildren;
         const {child: firstIcon} = firstButton?.icon ?? {child: null};
-
-        // if no icons there's nothing to adjust
         if (!firstIcon)
             return;
 
-        // Enforce valid spacings during the size request
         firstIcon.ensure_style();
         const [, , iconWidth, iconHeight] = firstIcon.get_preferred_size();
         const [, , buttonWidth, buttonHeight] = firstButton.get_preferred_size();
@@ -1286,19 +1652,15 @@ export const DockDash = GObject.registerClass({
         const effectiveCount = iconChildren.length + extraSlots;
 
         if (this._isHorizontal) {
-            // Subtract icon padding and box spacing from the available width
             availSpace -= effectiveCount * (buttonWidth - iconWidth) +
                            (iconChildren.length - 1) * spacing;
-
             if (this._separator) {
                 const [, , separatorWidth] = this._separator.get_preferred_size();
                 availSpace -= separatorWidth + spacing;
             }
         } else {
-            // Subtract icon padding and box spacing from the available height
             availSpace -= effectiveCount * (buttonHeight - iconHeight) +
                            (iconChildren.length - 1) * spacing;
-
             if (this._separator) {
                 const [, , , separatorHeight] = this._separator.get_preferred_size();
                 availSpace -= separatorHeight + spacing;
@@ -1319,55 +1681,68 @@ export const DockDash = GObject.registerClass({
             return;
 
         const oldIconSize = this.iconSize;
-        this._rebaseMagnify();
         this.iconSize = newIconSize;
         this.emit('icon-size-changed');
 
         const scale = oldIconSize / newIconSize;
         for (let i = 0; i < iconChildren.length; i++) {
             const {icon} = iconChildren[i].child._delegate;
-
-            // Set the new size immediately, to keep the icons' sizes
-            // in sync with this.iconSize
             icon.setIconSize(this.iconSize);
 
-            // Don't animate the icon size change when the overview
-            // is transitioning, not visible or when initially filling
-            // the dash
             if (!Main.overview.visible || Main.overview.animationInProgress ||
                 !this._shownInitially)
                 continue;
 
             const [targetWidth, targetHeight] = icon.icon.get_size();
-
-            // Scale the icon's texture to the previous size and
-            // tween to the new size
-            icon.icon.set_size(icon.icon.width * scale,
-                icon.icon.height * scale);
-
+            icon.icon.set_size(icon.icon.width * scale, icon.icon.height * scale);
             icon.icon.ease({
                 width: targetWidth,
                 height: targetHeight,
                 duration: DASH_ANIMATION_TIME,
                 mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+                // Slots are sized from cached measurements; take the final size.
+                onStopped: i === iconChildren.length - 1
+                    ? () => this._refreshSlotRestSizes() : undefined,
             });
         }
 
         if (this._separator) {
             const animateProperties = this._isHorizontal
                 ? {height: this.iconSize} : {width: this.iconSize};
-
             this._separator.ease({
                 ...animateProperties,
                 duration: DASH_ANIMATION_TIME,
                 mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
             });
         }
+
+        this._refreshSlotRestSizes();
+    }
+
+    _refreshSlotRestSizes() {
+        this._store.updateSlotSizes(slot => this._measureActorRestSize(slot.meta?.actor));
+    }
+
+    _ensureSeparator() {
+        if (!this._separator) {
+            this._separator = new St.Widget({
+                style_class: 'dash-separator',
+                x_align: this._isHorizontal
+                    ? Clutter.ActorAlign.FILL : Clutter.ActorAlign.CENTER,
+                y_align: this._isHorizontal
+                    ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.FILL,
+                width: this._isHorizontal ? -1 : this.iconSize,
+                height: this._isHorizontal ? this.iconSize : -1,
+                reactive: true,
+                track_hover: true,
+            });
+            this._separator.connect('notify::hover', a => this._ensureItemVisibility(a));
+        }
+        return this._separator;
     }
 
     _redisplay() {
         const favorites = AppFavorites.getAppFavorites().getFavoriteMap();
-
         let running = this._appSystem.get_running();
         const dockManager = Docking.DockManager.getDefault();
         const {settings} = dockManager;
@@ -1376,57 +1751,56 @@ export const DockDash = GObject.registerClass({
             xAlign: Clutter.ActorAlign.FILL,
             yAlign: Clutter.ActorAlign.FILL,
         });
-        if (dockManager.settings.dockExtended) {
+        if (settings.dockExtended) {
             if (!this._isHorizontal) {
-                this._scrollView.yAlign = dockManager.settings.alwaysCenterIcons
+                this._scrollView.yAlign = settings.alwaysCenterIcons
                     ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START;
             } else {
-                this._scrollView.xAlign = dockManager.settings.alwaysCenterIcons
+                this._scrollView.xAlign = settings.alwaysCenterIcons
                     ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START;
             }
         }
 
-        if (settings.isolateWorkspaces ||
-            settings.isolateMonitors) {
-            // When using isolation, we filter out apps that have no windows in
-            // the current workspace
+        if (settings.isolateWorkspaces || settings.isolateMonitors) {
             const monitorIndex = this._monitorIndex;
             running = running.filter(app =>
                 AppIcons.getInterestingWindows(app.get_windows(), monitorIndex).length);
         }
 
-        const children = this._box.get_children().filter(actor => {
-            return actor.child &&
-                   actor.child._delegate &&
-                   actor.child._delegate.app;
-        });
-        // Apps currently in the dash
-        let oldApps = children.map(actor => actor.child._delegate.app);
-        // Apps supposed to be in the dash
-        const newApps = [];
+        // Preserve existing running-app order across redisplays. A slot still
+        // fading out is included: reconcileSlots() revives it, so its app must
+        // keep the same icon or the old one is stranded in the strip.
+        const existingById = new Map();
+        const oldApps = [];
+        for (const slot of this._store.slots) {
+            if (slot.kind === SlotKind.SEPARATOR)
+                continue;
+            const app = slot.meta?.app;
+            const actor = slot.meta?.actor;
+            if (app && actor && !actor._itemDestroyed) {
+                existingById.set(slot.id, {app, actor});
+                oldApps.push(app);
+            }
+        }
 
+        const favApps = [];
+        const nonFavApps = [];
         const {showFavorites} = settings;
         if (showFavorites)
-            newApps.push(...Object.values(favorites));
+            favApps.push(...Object.values(favorites));
 
         if (settings.showRunning) {
-            // We reorder the running apps so that they don't change position on the
-            // dash with every redisplay() call
-
-            // First: add the apps from the oldApps list that are still running
             oldApps.forEach(oldApp => {
                 const index = running.indexOf(oldApp);
                 if (index > -1) {
                     const [app] = running.splice(index, 1);
                     if (!showFavorites || !(app.get_id() in favorites))
-                        newApps.push(app);
+                        nonFavApps.push(app);
                 }
             });
-
-            // Second: add the new apps
             running.forEach(app => {
                 if (!showFavorites || !(app.get_id() in favorites))
-                    newApps.push(app);
+                    nonFavApps.push(app);
             });
         }
 
@@ -1435,175 +1809,124 @@ export const DockDash = GObject.registerClass({
             this._signalsHandler.addWithLabel(Labels.SHOW_MOUNTS,
                 dockManager.removables, 'changed', this._queueRedisplay.bind(this));
             dockManager.removables.getApps().forEach(removable => {
-                if (!newApps.includes(removable))
-                    newApps.push(removable);
+                if (!nonFavApps.includes(removable) && !favApps.includes(removable))
+                    nonFavApps.push(removable);
             });
-        } else {
-            oldApps = oldApps.filter(app => !app.location || app.isTrash);
         }
 
         if (dockManager.trash) {
             const trashApp = dockManager.trash.getApp();
-            if (!newApps.includes(trashApp))
-                newApps.push(trashApp);
-        } else {
-            oldApps = oldApps.filter(app => !app.isTrash);
+            if (!nonFavApps.includes(trashApp) && !favApps.includes(trashApp))
+                nonFavApps.push(trashApp);
         }
 
-        // Temporary remove the separator so that we don't compute to position icons
-        const oldSeparatorPos = this._box.get_children().indexOf(this._separator);
-        if (this._separator)
-            this._box.remove_child(this._separator);
+        // Build unified ordered slot descriptors (favorites, optional
+        // separator, running/locations, and registered providers).
+        const desired = [];
+        const makeAppDescriptor = (app, favorite) => {
+            const id = `app:${app.get_id()}`;
+            const reused = existingById.get(id);
+            const canReuse = Boolean(reused && reused.app === app);
+            if (reused && !canReuse)
+                reused.actor.destroy();
+            const actor = canReuse ? reused.actor : this._createAppItem(app);
+            if (!actor.get_parent())
+                this._box.add_child(actor);
+            const metrics = this._measureActorRestSize(actor);
+            return {
+                id,
+                kind: app.location || app.isTrash ? SlotKind.LOCATION : SlotKind.APP,
+                favorite,
+                magnifiable: true,
+                ...metrics,
+                meta: {app, actor},
+            };
+        };
 
-        // Figure out the actual changes to the list of items; we iterate
-        // over both the list of items currently in the dash and the list
-        // of items expected there, and collect additions and removals.
-        // Moves are both an addition and a removal, where the order of
-        // the operations depends on whether we encounter the position
-        // where the item has been added first or the one from where it
-        // was removed.
-        // There is an assumption that only one item is moved at a given
-        // time; when moving several items at once, everything will still
-        // end up at the right position, but there might be additional
-        // additions/removals (e.g. it might remove all the launchers
-        // and add them back in the new order even if a smaller set of
-        // additions and removals is possible).
-        // If above assumptions turns out to be a problem, we might need
-        // to use a more sophisticated algorithm, e.g. Longest Common
-        // Subsequence as used by diff.
+        for (const extra of this._store.getProviderSlots('before-favorites'))
+            desired.push(extra);
 
-        const addedItems = [];
-        const removedActors = [];
+        for (const app of favApps)
+            desired.push(makeAppDescriptor(app, true));
 
-        let newIndex = 0;
-        let oldIndex = 0;
-        while (newIndex < newApps.length || oldIndex < oldApps.length) {
-            const oldApp = oldApps.length > oldIndex ? oldApps[oldIndex] : null;
-            const newApp = newApps.length > newIndex ? newApps[newIndex] : null;
+        const afterFavExtras = this._store.getProviderSlots('after-favorites');
+        const endExtras = this._store.getProviderSlots('end');
+        const hasRightSection = nonFavApps.length > 0 || afterFavExtras.length > 0 || endExtras.length > 0;
 
-            // No change at oldIndex/newIndex
-            if (oldApp === newApp) {
-                oldIndex++;
-                newIndex++;
-                continue;
-            }
-
-            // App removed at oldIndex
-            if (oldApp && !newApps.includes(oldApp)) {
-                removedActors.push(children[oldIndex]);
-                oldIndex++;
-                continue;
-            }
-
-            // App added at newIndex
-            if (newApp && !oldApps.includes(newApp)) {
-                addedItems.push({
-                    app: newApp,
-                    item: this._createAppItem(newApp),
-                    pos: newIndex,
-                });
-                newIndex++;
-                continue;
-            }
-
-            // App moved
-            const nextApp = newApps.length > newIndex + 1
-                ? newApps[newIndex + 1] : null;
-            const insertHere = nextApp && nextApp === oldApp;
-            const alreadyRemoved = removedActors.reduce((result, actor) => {
-                const removedApp = actor.child._delegate.app;
-                return result || removedApp === newApp;
-            }, false);
-
-            if (insertHere || alreadyRemoved) {
-                const newItem = this._createAppItem(newApp);
-                addedItems.push({
-                    app: newApp,
-                    item: newItem,
-                    pos: newIndex + removedActors.length,
-                });
-                newIndex++;
-            } else {
-                removedActors.push(children[oldIndex]);
-                oldIndex++;
-            }
-        }
-
-        for (let i = 0; i < addedItems.length; i++) {
-            this._box.insert_child_at_index(addedItems[i].item,
-                addedItems[i].pos);
-        }
-
-        // An exiting icon stays in the box until its removal animation ends.
-        if (removedActors.length)
-            this._rebaseMagnify();
-        for (let i = 0; i < removedActors.length; i++) {
-            const item = removedActors[i];
-
-            // Don't animate item removal when the overview is transitioning
-            // or hidden
-            if (!Main.overview.animationInProgress && item.child.app.get_id() !== this._dropAppId)
-                item.animateOutAndDestroy();
-            else
-                item.destroy();
-        }
-
-        // Update separator
-        const nFavorites = Object.keys(favorites).length;
-        const nIcons = children.length + addedItems.length - removedActors.length;
-        if (nFavorites > 0 && nFavorites < nIcons) {
-            if (!this._separator) {
-                this._separator = new St.Widget({
-                    style_class: 'dash-separator',
-                    x_align: this._isHorizontal
-                        ? Clutter.ActorAlign.FILL : Clutter.ActorAlign.CENTER,
-                    y_align: this._isHorizontal
-                        ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.FILL,
-                    width: this._isHorizontal ? -1 : this.iconSize,
-                    height: this._isHorizontal ? this.iconSize : -1,
-                    reactive: true,
-                    track_hover: true,
-                });
-                this._separator.connect('notify::hover', a => this._ensureItemVisibility(a));
-            }
-            let pos = nFavorites + this._animatingPlaceholdersCount;
-            if (this._dragPlaceholder)
-                pos++;
-            const removedFavorites = removedActors.filter(a =>
-                children.indexOf(a) < oldSeparatorPos);
-            pos += removedFavorites.length;
-            this._box.insert_child_at_index(this._separator, pos);
+        if (favApps.length > 0 && hasRightSection) {
+            const sep = this._ensureSeparator();
+            if (!sep.get_parent())
+                this._box.add_child(sep);
+            const sepMetrics = this._measureActorRestSize(sep);
+            desired.push({
+                id: 'sep:favorites',
+                kind: SlotKind.SEPARATOR,
+                favorite: false,
+                magnifiable: false,
+                ...sepMetrics,
+                meta: {actor: sep},
+            });
         } else if (this._separator) {
             this._separator.destroy();
             this._separator = null;
         }
 
-        this._adjustIconSize();
+        for (const extra of afterFavExtras)
+            desired.push(extra);
 
-        // Skip animations on first run when adding the initial set
-        // of items, to avoid all items zooming in at once
+        for (const app of nonFavApps)
+            desired.push(makeAppDescriptor(app, false));
+
+        for (const extra of endExtras)
+            desired.push(extra);
+
         const animate = this._shownInitially &&
-            !Main.layoutManager._startingUp;
-
+            !Main.layoutManager._startingUp &&
+            !Main.overview.animationInProgress &&
+            animationsEnabled();
         if (!this._shownInitially)
             this._shownInitially = true;
 
-        for (const {app, item} of addedItems) {
-            // Hide the image before its first paint. The sprite supplies
-            // the entry motion, while the live item owns the indicator.
-            const landing = app.get_id() === this._dropAppId;
-            if (landing)
-                this._iconDrop.blendDockIcon(item.child.getDragActorSource());
-            item.show(animate && !landing);
+        const {added, pruned} = this._store.reconcileSlots(desired, {animate});
+
+        if (this._dropAppId) {
+            const dropSource = this.getAppIcons()
+                .find(icon => icon.app.get_id() === this._dropAppId)?.getDragActorSource();
+            this._iconDrop.ensureDockIconHidden(dropSource);
         }
 
-        // Workaround for https://bugzilla.gnome.org/show_bug.cgi?id=692744
-        // Without it, StBoxLayout may use a stale size cache
-        this._box.queue_relayout();
+        for (const slot of pruned) {
+            if (slot.kind !== SlotKind.SEPARATOR)
+                slot.meta?.actor?.destroy();
+        }
 
-        // This will update the size, and the corresponding number for each icon
+        // Keep Clutter child order aligned with logical slot order for Tab focus
+        // navigation and AT-SPI tree order.
+        for (let i = 0; i < this._store.slots.length; i++) {
+            const actor = this._store.slots[i].meta?.actor;
+            if (actor && actor.get_parent() === this._box)
+                this._box.set_child_at_index(actor, i);
+        }
+
+        this._adjustIconSize();
+        this._refreshSlotRestSizes();
+
+        for (const slot of added) {
+            const app = slot.meta?.app;
+            const actor = slot.meta?.actor;
+            if (!app || !actor)
+                continue;
+            const landing = app.get_id() === this._dropAppId;
+            if (landing)
+                this._iconDrop.blendDockIcon(actor.child.getDragActorSource());
+            actor.show(false);
+        }
+
+        this._applyStripLayout();
+        if (this._store.needsFrame())
+            this._ensureStripTimeline();
+
         this._updateNumberOverlay();
-
         this.updateShowAppsButton();
     }
 
@@ -1618,7 +1941,6 @@ export const DockDash = GObject.registerClass({
                 icon.setNumberOverlay(0);
                 counter++;
             } else {
-                // No overlay after 10
                 icon.setNumberOverlay(-1);
             }
             icon.updateNumberOverlay();
@@ -1627,9 +1949,7 @@ export const DockDash = GObject.registerClass({
 
     toggleNumberOverlay(activate) {
         const appIcons = this.getAppIcons();
-        appIcons.forEach(icon => {
-            icon.toggleNumberOverlay(activate);
-        });
+        appIcons.forEach(icon => icon.toggleNumberOverlay(activate));
     }
 
     _initializeIconSize(maxSize) {
@@ -1639,37 +1959,54 @@ export const DockDash = GObject.registerClass({
         if (Docking.DockManager.settings.iconSizeFixed) {
             this._availableIconSizes = [maxSize];
         } else {
-            this._availableIconSizes = baseIconSizes.filter(val => {
-                return val < maxSize;
-            });
+            this._availableIconSizes = baseIconSizes.filter(val => val < maxSize);
             this._availableIconSizes.push(maxSize);
         }
     }
 
     setIconSize(maxSize, doNotAnimate) {
         this._initializeIconSize(maxSize);
-
         if (doNotAnimate)
             this._shownInitially = false;
-
         this._queueRedisplay();
     }
 
-    /**
-     * Reset the displayed apps icon to maintain the correct order when changing
-     * show favorites/show running settings
-     */
-    resetAppIcons() {
-        const children = this._box.get_children().filter(actor => {
-            return actor.child &&
-                   !!actor.child.icon;
-        });
-        for (let i = 0; i < children.length; i++) {
-            const item = children[i];
-            item.destroy();
-        }
+    syncThemeStyles() {
+        const shrink = Docking.DockManager.settings.customThemeShrink;
+        const syncLabel = label => {
+            if (!label)
+                return;
+            if (shrink)
+                label.add_style_class_name('shrink');
+            else
+                label.remove_style_class_name('shrink');
+        };
+        for (const slot of this._store.slots)
+            syncLabel(slot.meta?.actor?.label);
+        syncLabel(this._showAppsIcon?.label);
+        this._refreshSlotRestSizes();
+        this._applyStripLayout();
+    }
 
-        // to avoid ugly animations, just suppress them like when dash is first loaded.
+    refreshAppIcons() {
+        for (const icon of this.getAppIcons()) {
+            icon.icon?.update?.();
+            icon._indicator?.update?.();
+        }
+        this._showAppsIcon?.icon?.update?.();
+    }
+
+    resetAppIcons() {
+        const slots = [...this._store.slots];
+        this._store.reconcileSlots([], {animate: false});
+        for (const slot of slots) {
+            if (slot.kind !== SlotKind.SEPARATOR)
+                slot.meta?.actor?.destroy();
+        }
+        if (this._separator) {
+            this._separator.destroy();
+            this._separator = null;
+        }
         this._shownInitially = false;
         this._redisplay();
     }
@@ -1680,7 +2017,7 @@ export const DockDash = GObject.registerClass({
 
     showShowAppsButton() {
         if (!this._showAppsIcon.visible) {
-            this._rebaseMagnify();
+            this.invalidateMagnifyGeometry();
             this._queueRedisplay();
         }
         this._showAppsIcon.visible = true;
@@ -1690,7 +2027,7 @@ export const DockDash = GObject.registerClass({
 
     hideShowAppsButton() {
         if (this._showAppsIcon.visible) {
-            this._rebaseMagnify();
+            this.invalidateMagnifyGeometry();
             this._queueRedisplay();
         }
         this._showAppsIcon.visible = false;
@@ -1713,10 +2050,8 @@ export const DockDash = GObject.registerClass({
     }
 
     setMaxSize(maxWidth, maxHeight) {
-        if (this._maxWidth === maxWidth &&
-            this._maxHeight === maxHeight)
+        if (this._maxWidth === maxWidth && this._maxHeight === maxHeight)
             return;
-
         this._maxWidth = maxWidth;
         this._maxHeight = maxHeight;
         this._queueRedisplay();
@@ -1734,7 +2069,7 @@ export const DockDash = GObject.registerClass({
         const edge = settings.showAppsAtTop
             ? showAppsContainer.get_first_child() : showAppsContainer.get_last_child();
         if (parent && (parent !== showAppsContainer || edge !== this._showAppsIcon)) {
-            this._rebaseMagnify();
+            this.invalidateMagnifyGeometry();
             this._queueRedisplay();
         }
         const needsFirstLastChildWorkaround = Config.PACKAGE_VERSION.split('.')[0] < 49;
@@ -1747,8 +2082,7 @@ export const DockDash = GObject.registerClass({
 
         if (this._showAppsIcon.get_parent() !== showAppsContainer) {
             this._showAppsIcon.get_parent()?.remove_child(this._showAppsIcon);
-
-            if (Docking.DockManager.settings.showAppsAtTop)
+            if (settings.showAppsAtTop)
                 showAppsContainer.insert_child_below(this._showAppsIcon, null);
             else
                 showAppsContainer.insert_child_above(this._showAppsIcon, null);
@@ -1760,11 +2094,6 @@ export const DockDash = GObject.registerClass({
 
         if (needsFirstLastChildWorkaround) {
             this._signalsHandler.removeWithLabel(Labels.FIRST_LAST_CHILD_WORKAROUND);
-
-            // This is indeed ugly, but we need to ensure that the last and first
-            // visible widgets are re-computed by St, that is buggy because of a
-            // mutter issue that is being fixed:
-            // https://gitlab.gnome.org/GNOME/mutter/-/merge_requests/2047
             if (!notifiedProperties.includes('first-child'))
                 showAppsContainer.notify('first-child');
             if (!notifiedProperties.includes('last-child'))
@@ -1773,20 +2102,14 @@ export const DockDash = GObject.registerClass({
     }
 });
 
-
 /**
- * This is a copy of the same function in utils.js, but also adjust horizontal scrolling
- * and perform few further checks on the current value to avoid changing the values when
- * it would be clamp to the current one in any case.
- * Return the amount of shift applied
+ * Adjust horizontal and vertical scrolling to keep `actor` visible inside
+ * `scrollView`, returning the applied `[dx, dy]` shift.
  *
  * @param scrollView
  * @param actor
  */
 function ensureActorVisibleInScrollView(scrollView, actor) {
-    // access to scrollView.[hv]scroll was deprecated in gnome 46
-    // instead, adjustment can be accessed directly
-    // keep old way for backwards compatibility (gnome <= 45)
     const vAdjustment = scrollView.vadjustment ?? scrollView.vscroll.adjustment;
     const hAdjustment = scrollView.hadjustment ?? scrollView.hscroll.adjustment;
     const {value: vValue0, pageSize: vPageSize, upper: vUpper} = vAdjustment;
@@ -1802,7 +2125,7 @@ function ensureActorVisibleInScrollView(scrollView, actor) {
     }
 
     const box = actor.get_allocation_box();
-    let {y1} = box, {y2} = box, {x1} = box, {x2} = box;
+    let {y1, y2, x1, x2} = box;
 
     let parent = actor.get_parent();
     while (parent !== scrollView) {

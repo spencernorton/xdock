@@ -69,6 +69,11 @@ const {gettext: __} = Extension;
 // memory bound for very large catalogs rather than a multiple of the result cap.
 const MAX_CACHED_BUTTONS = 256;
 const CLOSED_CACHE_DELAY = 3000;
+// Login work goes first; the launcher then builds itself so its first open
+// costs what a reopen does.
+export const PREWARM_DELAY = 4000;
+// Long enough for the hidden launcher to be painted once, even under load.
+const PREWARM_PAINT_TIME = 250;
 
 // The All Apps row's id. A Symbol rather than a string on purpose: drawer ids
 // are folder names in app-folders, and every path that touches one --
@@ -396,6 +401,15 @@ export class AppGridLauncher {
                 return GLib.SOURCE_REMOVE;
             }),
             id => GLib.source_remove(id));
+        const timeoutTask = delay => new DeferredTask(
+            callback => GLib.timeout_add(GLib.PRIORITY_LOW, delay, () => {
+                callback();
+                return GLib.SOURCE_REMOVE;
+            }),
+            id => GLib.source_remove(id));
+        this._prewarmTask = timeoutTask(PREWARM_DELAY);
+        this._prewarmPaintTask = timeoutTask(PREWARM_PAINT_TIME);
+        this._prewarmActor = null;
 
         this._appSystem = null;
         this._appFavorites = null;
@@ -505,6 +519,7 @@ export class AppGridLauncher {
             return false;
 
         try {
+            this._endPrewarm();
             this._cacheReleaseTask.cancel();
             // The source actor and arrow side are fixed at construction time. A
             // different monitor's button therefore needs a new anchored menu.
@@ -539,6 +554,61 @@ export class AppGridLauncher {
             logError(error, 'Unable to open the XDock application launcher');
             return false;
         }
+    }
+
+    /**
+     * Build the launcher once, off the critical path, so the first open
+     * after login reuses a warm menu. It is painted once at opacity 1 and
+     * hidden from pick: a fully transparent actor is skipped by the paint,
+     * which would leave its icon textures and GPU state for the first open.
+     *
+     * @param {Function} getSourceButton returns the show-apps button to open from
+     */
+    schedulePrewarm(getSourceButton) {
+        this._prewarmTask.schedule(() => {
+            if (Main.layoutManager._startingUp) {
+                this.schedulePrewarm(getSourceButton);
+                return;
+            }
+            const sourceButton = getSourceButton();
+            if (this._destroyed || this.isOpen || !sourceButton?.mapped ||
+                this._menu && this._sourceButton === sourceButton)
+                return;
+
+            try {
+                this._rebuild(sourceButton, Utils.getPosition());
+                if (!this._applyResponsiveLayout()) {
+                    this._destroyMenu();
+                    return;
+                }
+                this._renderDrawers();
+                this._setEntryText('');
+                this._renderResults('');
+            } catch (error) {
+                this._destroyMenu();
+                logError(error, 'Unable to prepare the XDock application launcher');
+                return;
+            }
+
+            const {actor} = this._menu;
+            this._prewarmActor = actor;
+            Shell.util_set_hidden_from_pick(actor, true);
+            actor.opacity = 1;
+            actor.show();
+            this._prewarmPaintTask.schedule(() => this._endPrewarm());
+        });
+    }
+
+    _endPrewarm() {
+        this._prewarmPaintTask.cancel();
+        const actor = this._prewarmActor;
+        this._prewarmActor = null;
+        if (!actor)
+            return;
+
+        Shell.util_set_hidden_from_pick(actor, false);
+        actor.hide();
+        actor.opacity = 255;
     }
 
     close({restoreFocus = false, animate = true} = {}) {
@@ -1605,6 +1675,7 @@ export class AppGridLauncher {
         this._destroyed = true;
         this._tryCleanup('drawer deletion dialog', () => this._deleteDialog?.close());
         this._tryCleanup('layout callback', () => this._layoutTask?.deactivate());
+        this._tryCleanup('launcher prewarm', () => this._prewarmTask?.deactivate());
         this._tryCleanup('idle sources', () => this._cancelIdleSources());
         this._tryCleanup('drag monitor', () => this._removeDragMonitor());
         const signalsHandler = this._signalsHandler;
@@ -1974,6 +2045,7 @@ export class AppGridLauncher {
     }
 
     _destroyMenu() {
+        this._tryCleanup('launcher prewarm paint', () => this._endPrewarm());
         this._drawerDrop.cancel();
         this._releaseDockMagnify({immediately: true});
         this._stopSmoothScroll();

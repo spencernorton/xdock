@@ -45,13 +45,13 @@ test('dummy overview still requires core layout and deferred-work surfaces', () 
     assert.ok(!missing.includes('Main.overview._overview.controls'));
 });
 
-test('missing Dash delegate fails the strict preflight', () => {
+test('missing ShowAppsIcon drag hook fails the strict preflight', () => {
     const api = makeCompatibleShellApi();
-    delete api.Dash.Dash.prototype._syncLabel;
+    delete api.Dash.ShowAppsIcon.prototype.setDragApp;
 
     const report = probeShellCapabilities(api);
     assert.equal(report.supported, false);
-    assert.deepEqual(report.missing, ['Dash.Dash.prototype._syncLabel']);
+    assert.deepEqual(report.missing, ['Dash.ShowAppsIcon.prototype.setDragApp']);
 });
 
 test('missing Dash superclass and default icon/menu hooks fail preflight', () => {
@@ -130,7 +130,7 @@ test('read-only private state fails before the first assignment', () => {
 
 test('unsupported gate runs fallback and never invokes mutation callback', () => {
     const api = makeCompatibleShellApi();
-    delete api.Dash.Dash.prototype.acceptDrop;
+    delete api.Dash.DashItemContainer.prototype.hideLabel;
     let mutations = 0;
     let fallbacks = 0;
 
@@ -143,7 +143,7 @@ test('unsupported gate runs fallback and never invokes mutation callback', () =>
 
     assert.equal(mutations, 0);
     assert.equal(fallbacks, 1);
-    assert.deepEqual(result, ['Dash.Dash.prototype.acceptDrop']);
+    assert.deepEqual(result, ['Dash.DashItemContainer.prototype.hideLabel']);
 });
 
 test('probe exceptions also fail closed without mutation', () => {
@@ -186,7 +186,7 @@ test('unsupported error gives one actionable stock-Dash message', () => {
 
 test('unsupported enable throws before manager export or Shell order', () => {
     const api = makeCompatibleShellApi();
-    delete api.Dash.Dash.prototype.acceptDrop;
+    delete api.Dash.DashItemContainer.prototype.hideLabel;
     const extensionOrder = [];
     // Model Ubuntu Dock having withdrawn while the user dock was attempted.
     let ubuntuDockManager = null;
@@ -257,4 +257,6 @@ test('production wiring gates before singleton and removes diagnostic probe', as
     assert.ok(failClosed.indexOf('onFailClosed?.(this)') <
         failClosed.indexOf('const errors = this.destroy()'));
     assert.doesNotMatch(dash, /checkShellApiCompatibility/);
+    assert.doesNotMatch(dash, /Dash\.Dash\.prototype\./,
+        'DockDash must not call private Dash.Dash.prototype methods');
 });
