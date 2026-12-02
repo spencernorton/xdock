@@ -49,6 +49,7 @@ import {Extension} from './dependencies/shell/extensions/extension.js';
 import {animationsEnabled} from './animationSettings.js';
 import {AppBadgeCounts} from './appBadgeCounts.js';
 import {DockBlur} from './dockBlur.js';
+import {DashSlideContainer} from './dockSlider.js';
 import {
     DeferredTask,
     LifecycleState,
@@ -102,138 +103,6 @@ const DEFAULT_SHELL_API = Object.freeze({
     SwitcherPopup,
     Workspace,
     WorkspacesView,
-});
-
-/**
- * A simple St.Widget with one child whose allocation takes into account the
- * slide out of its child via the slide-x property ([0:1]).
- *
- * Required since I want to track the input region of this container which is
- * based on its allocation even if the child overflows the parent actor. By doing
- * this the region of the dash that is slide-out is not stealing anymore the input
- * regions making the extension usable when the primary monitor is the right one.
- *
- * The slide-x parameter can be used to directly animate the sliding. The parent
- * must have a WEST (SOUTH) anchor_point to achieve the sliding to the RIGHT (BOTTOM)
- * side.
- */
-const DashSlideContainer = GObject.registerClass({
-    Properties: {
-        'monitor-index': GObject.ParamSpec.uint(
-            'monitor-index', 'monitor-index', 'monitor-index',
-            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT_ONLY,
-            0, GLib.MAXUINT32, 0),
-        'side': GObject.ParamSpec.enum(
-            'side', 'side', 'side',
-            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT_ONLY,
-            St.Side, St.Side.LEFT),
-        'slide-x': GObject.ParamSpec.double(
-            'slide-x', 'slide-x', 'slide-x',
-            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT,
-            0, 1, 1),
-    },
-}, class DashSlideContainer extends St.Bin {
-    _init(params = {}) {
-        super._init(params);
-
-        this._slideoutSize = 0; // minimum size when slided out
-        this.connect('notify::slide-x', () => this.queue_relayout());
-
-        if (this.side === St.Side.TOP && DockManager.settings.dockFixed) {
-            this._signalsHandler = new Utils.GlobalSignalsHandler(this);
-            this._signalsHandler.add(Main.panel, 'notify::height',
-                () => this.queue_relayout());
-        }
-    }
-
-    vfunc_allocate(box) {
-        const contentBox = this.get_theme_node().get_content_box(box);
-
-        this.set_allocation(box);
-
-        if (!this.child)
-            return;
-
-        const availWidth = contentBox.x2 - contentBox.x1;
-        let availHeight = contentBox.y2 - contentBox.y1;
-        const [, , natChildWidth, natChildHeight] =
-            this.child.get_preferred_size();
-
-        const childWidth = natChildWidth;
-        const childHeight = natChildHeight;
-
-        const childBox = new Clutter.ActorBox();
-
-        const slideoutSize = this._slideoutSize;
-
-        if (this.side === St.Side.LEFT) {
-            childBox.x1 = (this.slideX - 1) * (childWidth - slideoutSize);
-            childBox.x2 = slideoutSize + this.slideX * (childWidth - slideoutSize);
-            childBox.y1 = 0;
-            childBox.y2 = childBox.y1 + childHeight;
-        } else if ((this.side === St.Side.RIGHT) || (this.side === St.Side.BOTTOM)) {
-            childBox.x1 = 0;
-            childBox.x2 = childWidth;
-            childBox.y1 = 0;
-            childBox.y2 = childBox.y1 + childHeight;
-        } else if (this.side === St.Side.TOP) {
-            const monitor = Main.layoutManager.monitors[this.monitorIndex];
-            let yOffset = 0;
-            if (Main.panel.x === monitor.x && Main.panel.y === monitor.y &&
-                DockManager.settings.dockFixed)
-                yOffset = Main.panel.height;
-            childBox.x1 = 0;
-            childBox.x2 = childWidth;
-            childBox.y1 = (this.slideX - 1) * (childHeight - slideoutSize) + yOffset;
-            childBox.y2 = slideoutSize + this.slideX * (childHeight - slideoutSize) + yOffset;
-            availHeight += yOffset;
-        }
-
-        this.child.allocate(childBox);
-
-        if (this.slideX >= 1) {
-            this.child.remove_clip();
-        } else {
-            this.child.set_clip(-childBox.x1, -childBox.y1,
-                -childBox.x1 + availWidth, -childBox.y1 + availHeight);
-        }
-    }
-
-    /**
-     * Just the child width but taking into account the slided out part
-     *
-     * @param forHeight
-     */
-    vfunc_get_preferred_width(forHeight) {
-        let [minWidth, natWidth] = super.vfunc_get_preferred_width(forHeight || 0);
-        if ((this.side ===  St.Side.LEFT) || (this.side === St.Side.RIGHT)) {
-            minWidth = (minWidth - this._slideoutSize) * this.slideX + this._slideoutSize;
-            natWidth = (natWidth - this._slideoutSize) * this.slideX + this._slideoutSize;
-        }
-        return [minWidth, natWidth];
-    }
-
-    /**
-     * Just the child height but taking into account the slided out part
-     *
-     * @param forWidth
-     */
-    vfunc_get_preferred_height(forWidth) {
-        let [minHeight, natHeight] = super.vfunc_get_preferred_height(forWidth || 0);
-        if ((this.side ===  St.Side.TOP) || (this.side ===  St.Side.BOTTOM)) {
-            minHeight = (minHeight - this._slideoutSize) * this.slideX + this._slideoutSize;
-            natHeight = (natHeight - this._slideoutSize) * this.slideX + this._slideoutSize;
-
-            if (this.side === St.Side.TOP && DockManager.settings.dockFixed) {
-                const monitor = Main.layoutManager.monitors[this.monitorIndex];
-                if (Main.panel.x === monitor.x && Main.panel.y === monitor.y) {
-                    minHeight += Main.panel.height;
-                    natHeight += Main.panel.height;
-                }
-            }
-        }
-        return [minHeight, natHeight];
-    }
 });
 
 const XDock = GObject.registerClass({
@@ -366,24 +235,14 @@ const XDock = GObject.registerClass({
         this._motionController = new Motion.DockMotionController({
             initialState: this._dockState,
             getProgress: () => this._slider.slideX,
-            hasActiveTransition: () =>
-                this._slider.get_transition('slide-x') !== null,
+            hasActiveTransition: () => this._slider.isSliding,
             startTransition: (plan, onComplete) => {
-                // This one transition serves BOTH directions, so a single mode
-                // would apply the enter curve to conceals. motion_easing is
-                // declared `reversible`, so pick per direction: revealing is an
-                // enter, hiding is an exit.
-                const revealing =
-                    plan.targetProgress === Motion.DockMotionTarget.SHOWN;
-                this._slider.ease_property('slide-x', plan.targetProgress, {
-                    duration: plan.duration,
-                    mode: revealing
-                        ? Clutter.AnimationMode.EASE_OUT_CUBIC
-                        : Clutter.AnimationMode.EASE_IN_CUBIC,
-                    onComplete,
-                });
+                this._slider.animateSlideTo(
+                    plan.targetProgress,
+                    plan.completeImmediately ? 0 : plan.fullDuration,
+                    onComplete);
             },
-            stopTransition: () => this._slider.remove_transition('slide-x'),
+            stopTransition: () => this._slider.stopSlide(),
             scheduleDelay: (delay, callback) => {
                 const sourceId = GLib.timeout_add(
                     GLib.PRIORITY_DEFAULT, Math.round(delay), () => {
@@ -490,9 +349,9 @@ const XDock = GObject.registerClass({
         // Since the actor is not a topLevel child and its parent is now not added to the Chrome,
         // the allocation change of the parent container (slide in and slideout) doesn't trigger
         // anymore an update of the input regions. Force the update manually, except during
-        // transient magnification sweeps so hover never recomputes workspace struts per frame.
+        // transient magnification sweeps or active slide frames (finalized on slide completion).
         this.connect('notify::allocation', () => {
-            if (this.dash?.isMagnifying)
+            if (this.dash?.isMagnifying || this._slider?.isSliding)
                 return;
             Main.layoutManager._queueUpdateRegions();
         });
@@ -952,7 +811,6 @@ const XDock = GObject.registerClass({
         const {settings} = DockManager;
 
         if (DockManager.settings.dockFixed) {
-            this._removeAnimations();
             this._animateIn(settings.animationTime, 0);
         } else if (this._intellihideIsEnabled) {
             if (!this.dash.requiresVisibility && this._intellihide.getOverlapStatus()) {
@@ -962,7 +820,6 @@ const XDock = GObject.registerClass({
                     this._animateOut(settings.animationTime, 0);
             } else {
                 this._ignoreHover = true;
-                this._removeAnimations();
                 this._animateIn(settings.animationTime, 0);
             }
         } else if (this._autohideIsEnabled) {
@@ -982,7 +839,6 @@ const XDock = GObject.registerClass({
 
         this._ignoreHover = true;
         this._intellihide.disable();
-        this._removeAnimations();
         this._animateIn(DockManager.settings.animationTime, 0);
     }
 
@@ -1085,21 +941,27 @@ const XDock = GObject.registerClass({
         if (this._intellihideIsEnabled)
             this._restoreUnredirect();
 
+        Main.layoutManager._queueUpdateRegions();
+
         if (plan.targetProgress === Motion.DockMotionTarget.SHOWN) {
             this.dash.setMagnifyVisible(true);
             // Remove barrier so that the mouse pointer is released and can
             // reach monitors on the other side of the dock. The short delay
             // gives users an opportunity to move from the edge onto the dock.
-            if (this._removeBarrierTimeoutId > 0)
+            if (this._removeBarrierTimeoutId > 0) {
                 GLib.source_remove(this._removeBarrierTimeoutId);
+                this._removeBarrierTimeoutId = 0;
+            }
             this._removeBarrierTimeoutId = GLib.timeout_add(
                 GLib.PRIORITY_DEFAULT, 100, this._removeBarrier.bind(this));
             return;
         }
 
         // Remove queued barrier removal timeout if any.
-        if (this._removeBarrierTimeoutId > 0)
+        if (this._removeBarrierTimeoutId > 0) {
             GLib.source_remove(this._removeBarrierTimeoutId);
+            this._removeBarrierTimeoutId = 0;
+        }
         this._updateBarrier();
         this.dash.iconAnimator.pause();
     }

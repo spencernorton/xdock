@@ -94,22 +94,24 @@ test('the exceptions that exist are the two documented overshoots', async () => 
     }
 });
 
-test('a bidirectional transition picks its curve by direction', async () => {
-    // The census alone cannot catch this: one site serving BOTH reveal and
-    // conceal passes by using either cubic mode, while silently applying the
-    // enter curve to exits. motion_easing declares `reversible`, so the dock
-    // slide must branch. Asserted structurally because there is exactly one
-    // such site and it is the dock's most-seen motion.
-    const docking = await readFile(new URL('docking.js', repoRoot), 'utf8');
+test('a bidirectional dock slide uses the continuous critically-damped spring engine', async () => {
+    const [docking, slider, spring] = await Promise.all([
+        readFile(new URL('docking.js', repoRoot), 'utf8'),
+        readFile(new URL('dockSlider.js', repoRoot), 'utf8'),
+        readFile(new URL('dockSlideSpring.js', repoRoot), 'utf8'),
+    ]);
     const start = docking.indexOf('startTransition:');
     assert.ok(start > 0, 'startTransition not found in docking.js');
-    const block = docking.slice(start, start + 900);
+    const block = docking.slice(start, start + 500);
 
-    assert.match(block, /DockMotionTarget\.SHOWN/,
-        'the dock slide must decide its curve from the target, not hardcode one');
-    assert.ok(block.includes(ENTER) && block.includes(EXIT),
-        `the dock slide must use ${ENTER} revealing and ${EXIT} concealing; ` +
-        'a single mode applies the enter curve to conceals too');
+    assert.match(block, /animateSlideTo\(/,
+        'the dock slide must delegate to DashSlideContainer.animateSlideTo()');
+    assert.match(block, /plan\.fullDuration/,
+        'the dock slide spring must use constant fullDuration stiffness across reversals');
+    assert.match(slider, /new DockSlideSpring\(/,
+        'DashSlideContainer must drive slide-x through DockSlideSpring');
+    assert.match(spring, /stepSpring\(/,
+        'DockSlideSpring must compose the analytical critically-damped spring step');
 });
 
 test('the guard has teeth', async () => {

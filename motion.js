@@ -263,7 +263,7 @@ function clampProgress(progress) {
  * @param {number} params.fullDuration full-travel duration in milliseconds
  * @param {boolean} params.animationsEnabled Shell animation policy result
  * @returns {{targetProgress: number, activeState: number, completedState: number,
- *   duration: number, completeImmediately: boolean}}
+ *   duration: number, fullDuration: number, completeImmediately: boolean}}
  */
 export function planDockTransition({
     currentProgress,
@@ -288,6 +288,7 @@ export function planDockTransition({
         activeState: showing ? DockMotionState.SHOWING : DockMotionState.HIDING,
         completedState: showing ? DockMotionState.SHOWN : DockMotionState.HIDDEN,
         duration,
+        fullDuration: safeDuration,
         completeImmediately: duration === 0,
     };
 }
