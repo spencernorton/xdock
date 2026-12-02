@@ -13,6 +13,7 @@ All notable changes to XDock are documented here.
 - Fix the drag-and-drop spacing and magnification glitch when dragging or cancelling an app from the Applications launcher onto a magnifying dock, with native Shell regression coverage.
 - Skip redundant `Main.layoutManager._queueUpdateRegions()` strut recomputation during transient dock magnification and dock slides.
 - Prepare the Applications launcher in the background a few seconds after login, so its first open is as fast as a reopen.
+- Recommend `gnome-rounded-blur` 2.2.0 or newer. Its pooled blur targets keep magnification cheap behind a blurred dock, which now resizes its background on more frames.
 
 ## 2.6.0 — 2026-11-28
 
