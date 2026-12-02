@@ -1,8 +1,10 @@
-import {Clutter, GObject} from './dependencies/gi.js';
+import {Clutter, GObject, St} from './dependencies/gi.js';
 import {Main} from './dependencies/shell/ui.js';
 import {AnimationUtils} from './dependencies/shell/misc.js';
 
+import {Utils} from './imports.js';
 import {animationsEnabled} from './animationSettings.js';
+import {planDropArcFrame} from './iconMotion.js';
 
 const DROP_DURATION = 250;
 
@@ -15,6 +17,7 @@ class DropLayer extends Clutter.Actor {
 
 export class IconDropAnimation {
     #layer = null;
+    #layerDestroyId = 0;
     #timeline = null;
     #dockIcon = null;
     #onStopped = null;
@@ -36,11 +39,18 @@ export class IconDropAnimation {
         const [pivotX, pivotY] = actor.get_pivot_point();
         const startX = actorX + actor.translation_x + width * (pivotX + (0.5 - pivotX) * actor.scale_x);
         const startY = actorY + actor.translation_y + height * (pivotY + (0.5 - pivotY) * actor.scale_y);
+        const side = Utils.getPosition();
+        const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
         const layer = new DropLayer({name: 'xdock-icon-drop', x: startX, y: startY});
         const timeline = new Clutter.Timeline({actor: layer, duration});
         this.#layer = layer;
         this.#timeline = timeline;
         this.#onStopped = onStopped;
+        this.#layerDestroyId = layer.connect('destroy', () => {
+            this.#layer = null;
+            this.#layerDestroyId = 0;
+            this.#finish();
+        });
 
         // An accepting target can take ownership of the drag sprite. Giving
         // it a new parent lets Shell finish the gesture and release its grab
@@ -65,31 +75,41 @@ export class IconDropAnimation {
                 return;
 
             const {origin, size} = destination.get_transformed_extents();
-            const progress = timeline.get_progress();
-            const x = origin.x + size.width / 2;
-            const y = origin.y + size.height / 2;
-            const endScale = drawer ? 0.2 : size.width / paintedWidth;
-            const scale = 1 + (endScale - 1) * progress;
-            layer.set_translation((x - startX) * progress,
-                (y - startY) * progress - 6 * Math.sin(Math.PI * progress), 0);
-            layer.set_scale(scale, scale);
+            const frame = planDropArcFrame({
+                progress: timeline.get_progress(),
+                startX,
+                startY,
+                endX: origin.x + size.width / 2,
+                endY: origin.y + size.height / 2,
+                paintedWidth,
+                destWidth: size.width,
+                drawer,
+                side,
+                scaleFactor,
+            });
+            layer.set_translation(frame.tx, frame.ty, 0);
+            layer.set_scale(frame.scale, frame.scale);
 
             // The drawer absorbs the thumbnail. On the dock, blend into the
             // real icon near the end and leave its running indicator alone.
-            const fade = drawer ? progress ** 2 : Math.max(0, (progress - 0.85) / 0.15);
-            layer.opacity = Math.round(255 * (1 - fade));
+            layer.opacity = frame.layerOpacity;
             if (!drawer)
-                this.blendDockIcon(destination, fade);
+                this.blendDockIcon(destination, frame.dockFade);
         });
         timeline.connect('completed', () => this.cancel());
         timeline.start();
         return true;
     }
 
+    ensureDockIconHidden(icon) {
+        if (this.#timeline && icon && this.#dockIcon?.actor !== icon)
+            this.blendDockIcon(icon, 0);
+    }
+
     blendDockIcon(icon, fade = 0) {
         if (this.#dockIcon?.actor !== icon) {
             this.#restoreDockIcon();
-            const {opacity} = icon;
+            const opacity = icon.opacity > 0 ? icon.opacity : 255;
             const destroyId = icon.connect('destroy', () => {
                 this.#dockIcon = null;
             });
@@ -108,17 +128,29 @@ export class IconDropAnimation {
         actor.opacity = opacity;
     }
 
+    #finish() {
+        const timeline = this.#timeline;
+        const onStopped = this.#onStopped;
+        this.#timeline = null;
+        this.#onStopped = null;
+        timeline?.stop();
+        this.#restoreDockIcon();
+        onStopped?.();
+    }
+
     cancel() {
-        if (!this.#timeline)
+        if (!this.#timeline && !this.#layer)
             return;
 
-        const onStopped = this.#onStopped;
-        this.#timeline.stop();
-        this.#timeline = null;
-        this.#layer.destroy();
-        this.#layer = null;
-        this.#restoreDockIcon();
-        this.#onStopped = null;
-        onStopped?.();
+        const layer = this.#layer;
+        if (layer) {
+            if (this.#layerDestroyId) {
+                layer.disconnect(this.#layerDestroyId);
+                this.#layerDestroyId = 0;
+            }
+            this.#layer = null;
+            layer.destroy();
+        }
+        this.#finish();
     }
 }

@@ -91,6 +91,8 @@ class DockDashItemContainer extends Dash.DashItemContainer {
         this._magnifyScale = 1;
         this._stripPresence = 1;
         this._magnifyHorizontal = position === St.Side.TOP || position === St.Side.BOTTOM;
+        this._lastLabelX = NaN;
+        this._lastLabelY = NaN;
     }
 
     setMagnifyScale(scale) {
@@ -155,16 +157,28 @@ class DockDashItemContainer extends Dash.DashItemContainer {
     }
 
     setMagnifyTranslation(value) {
-        if (this._magnifyHorizontal)
+        if (this._magnifyHorizontal) {
+            if (this.translation_x === value)
+                return;
             this.translation_x = value;
-        else
+        } else {
+            if (this.translation_y === value)
+                return;
             this.translation_y = value;
+        }
+        this.child?.syncFloatFromStrip?.();
         if (this.label?.visible)
             this.syncLabelPosition();
     }
 
     showLabel() {
         return AppIcons.itemShowLabel.call(this);
+    }
+
+    hideLabel() {
+        this._lastLabelX = NaN;
+        this._lastLabelY = NaN;
+        super.hideLabel();
     }
 
     // Keeps a showing label on the magnified icon as it grows, shrinks and
@@ -174,6 +188,10 @@ class DockDashItemContainer extends Dash.DashItemContainer {
             !this.label.get_stage())
             return;
         const [x, y] = AppIcons.itemPlaceLabel.call(this);
+        if (x === this._lastLabelX && y === this._lastLabelY)
+            return;
+        this._lastLabelX = x;
+        this._lastLabelY = y;
         this.label.set_position(x, y);
     }
 
@@ -923,8 +941,13 @@ export const DockDash = GObject.registerClass({
 
         let startedDropAnim = false;
         if (actor !== source) {
-            const getDestination = () => this.getAppIcons()
+            const findDropSource = () => this.getAppIcons()
                 .find(icon => icon.app.get_id() === id)?.getDragActorSource();
+            // Wait until reconcileSlots() consumes the virtual drop gap so a
+            // reordered icon does not glide toward its pre-drop slot before
+            // the deferred favorites redisplay moves it.
+            const getDestination = () => this._store.dropGapIndex >= 0
+                ? null : findDropSource();
             if (this._iconDrop.start(actor, getDestination, {
                 onStopped: () => {
                     this._dropAppId = null;
@@ -935,7 +958,7 @@ export const DockDash = GObject.registerClass({
                 startedDropAnim = true;
                 this._dropAppId = id;
                 this.holdMagnify(this._iconDrop);
-                const destination = getDestination();
+                const destination = findDropSource();
                 if (destination)
                     this._iconDrop.blendDockIcon(destination);
             }
@@ -1850,6 +1873,12 @@ export const DockDash = GObject.registerClass({
             this._shownInitially = true;
 
         const {added, pruned} = this._store.reconcileSlots(desired, {animate});
+
+        if (this._dropAppId) {
+            const dropSource = this.getAppIcons()
+                .find(icon => icon.app.get_id() === this._dropAppId)?.getDragActorSource();
+            this._iconDrop.ensureDockIconHidden(dropSource);
+        }
 
         for (const slot of pruned) {
             if (slot.kind !== SlotKind.SEPARATOR)

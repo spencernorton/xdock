@@ -54,6 +54,7 @@ export class IconAnimator {
             bounce: [],
         };
         this._offset = 0;
+        this._hopVector = HOP_VECTOR[St.Side.BOTTOM];
         this._restId = 0;
         this._timeline = new Clutter.Timeline({actor});
         this._newFrameId = this._timeline.connect('new-frame', () =>
@@ -91,9 +92,12 @@ export class IconAnimator {
     }
 
     addAnimation(target, name) {
+        const pairs = this._animations[name];
+        if (pairs.some(pair => pair.target === target))
+            return;
         const targetDestroyId = target.connect('destroy',
             () => this.removeAnimation(target, name));
-        this._animations[name].push({target, targetDestroyId});
+        pairs.push({target, targetDestroyId});
         this._count++;
         this._sync();
     }
@@ -121,6 +125,7 @@ export class IconAnimator {
             this._restId = 0;
             this._setOffset(0);
         } else if (!this._timeline.is_playing() && !this._restId) {
+            this._hopVector = HOP_VECTOR[getPosition()] ?? HOP_VECTOR[St.Side.BOTTOM];
             this._timeline.set_duration(
                 Math.round(AnimationUtils.adjustAnimationTime(HOP_TIME)));
             this._timeline.start();
@@ -144,7 +149,7 @@ export class IconAnimator {
             return;
 
         this._offset = fraction;
-        const [dx, dy] = HOP_VECTOR[getPosition()] ?? HOP_VECTOR[St.Side.BOTTOM];
+        const [dx, dy] = this._hopVector;
         const offset = HOP_HEIGHT * fraction;
         for (const {target} of this._animations.bounce) {
             target.translation_x = offset * dx;

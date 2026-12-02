@@ -13,7 +13,6 @@ import {
 } from './dependencies/gi.js';
 
 import {
-    AppDisplay,
     AppFavorites,
     Dash,
     Main,
@@ -30,7 +29,6 @@ import {
     DBusMenuUtils,
     Docking,
     Locations,
-    Motion,
     PopupMenuUtils,
     Theming,
     Utils,
@@ -39,6 +37,17 @@ import {
 
 import {Extension} from './dependencies/shell/extensions/extension.js';
 import {animationsEnabled} from './animationSettings.js';
+import {
+    ICON_SPRING_DURATION_MS,
+    createIconHoverSpring,
+    createLaunchBounceState,
+    iconHoverSpringNeedsFrame,
+    resetLaunchBounce,
+    stepIconHoverSpring,
+    stepLaunchBounce,
+    triggerLaunchBounce,
+} from './iconMotion.js';
+import {refinePopupMotion} from './popupMenuMotion.js';
 
 // Use __ () and N__() for the extension gettext domain, and reuse
 // the shell domain with the default _() and N_()
@@ -78,24 +87,8 @@ const scrollAction = Object.freeze({
 // module "Dash" did not export DASH_ITEM_LABEL_SHOW_TIME, so let's define it.
 const DASH_ITEM_LABEL_SHOW_TIME = Dash.DASH_ITEM_LABEL_SHOW_TIME ?? 150;
 
-// motion_ms.fast. Hover and press are direct answers to the pointer, so they
-// take the shortest step on the scale; anything slower reads as lag rather
-// than feedback.
-const ICON_MOTION_TIME = 190;
-
 // Which way "up" is for a lifted icon: away from the screen edge the dock is
-// docked against. Lives here rather than in motion.js because this is the only
-// side that knows St.Side, which keeps planIconMotion() testable under node.
-// The launch bounce: a full hop clear of the dock and a smaller second one,
-// measured in icon sizes so a large dock bounces as far as it looks like it
-// should. Each rise is an enter (motion_ms.fast) and each fall an exit
-// (motion_ms.standard), which is also the right physics -- you decelerate on
-// the way up and accelerate on the way down.
-const ICON_LAUNCH_HOPS = Object.freeze([
-    Object.freeze({height: 0.6, rise: 190, fall: 250}),
-    Object.freeze({height: 0.22, rise: 150, fall: 190}),
-]);
-
+// docked against.
 const ICON_LIFT_VECTOR = Object.freeze({
     [St.Side.TOP]: [0, 1],
     [St.Side.BOTTOM]: [0, -1],
@@ -195,32 +188,17 @@ export const DockAbstractAppIcon = GObject.registerClass({
         this._signalsHandler.add(St.ThemeContext.get_for_stage(global.stage),
             'notify::scale-factor', () => this.icon.update());
 
-        // Monitor windows-changes instead of app state.
-        // Keep using the same Id and function callback (that is extended)
-        if (this._stateChangedId > 0) {
-            this.app.disconnect(this._stateChangedId);
-            this._stateChangedId = 0;
-        }
-
         this._signalsHandler.add(this.app, 'windows-changed', () => this._updateWindows());
         this._signalsHandler.add(this.app, 'notify::state', () => this._updateRunningState());
         this._signalsHandler.add(global.display, 'window-demands-attention', (_dpy, window) =>
             this._onWindowDemandsAttention(window));
         this._signalsHandler.add(global.display, 'window-marked-urgent', (_dpy, window) =>
             this._onWindowDemandsAttention(window));
-
-        // In Wayland sessions, this signal is needed to track the state of windows dragged
-        // from one monitor to another. As this is triggered quite often (whenever a new
-        // window of any application opened or moved to a different desktop),
-        // we restrict this signal to  the case when Labels.ISOLATE_MONITORS is true,
-        // and if there are at least 2 monitors.
-        if (Docking.DockManager.settings.isolateMonitors &&
-            Main.layoutManager.monitors.length > 1) {
-            this._signalsHandler.addWithLabel(Labels.ISOLATE_MONITORS,
-                global.display,
-                'window-entered-monitor',
-                this._onWindowEntered.bind(this));
-        }
+        this._signalsHandler.add(Docking.DockManager.settings, 'changed::isolate-monitors', () => {
+            this._syncMonitorIsolation();
+            this._updateWindows();
+        });
+        this._syncMonitorIsolation();
 
         this.connect('notify::running', () => {
             if (this.running)
@@ -251,13 +229,23 @@ export const DockAbstractAppIcon = GObject.registerClass({
         this._floatClone = null;
         this._floatChain = [];
         this._floatChainToken = {};
-        this.connect('destroy', () => {
-            this._floatGone = true;
-            this._disconnectFloatChain();
-            this._floatLayer?.destroy();
-            this._floatLayer = null;
-            this._floatClone = null;
-        });
+        this._floatGone = false;
+
+        this._hoverSpring = createIconHoverSpring();
+        this._hoverTimeline = null;
+        this._hoverLastTime = 0;
+
+        this._launchBounce = createLaunchBounceState();
+        this._launchTimeline = null;
+        this._launchLastTime = 0;
+        this._launchScaleAcross = 1;
+        this._launchScaleLift = 1;
+
+        this._iconGeometryLaterId = 0;
+
+        this._numberOverlayOrder = -1;
+        this._numberOverlayBin = null;
+        this._numberOverlayLabel = null;
 
         const {notificationsMonitor} = Docking.DockManager.getDefault();
 
@@ -288,30 +276,10 @@ export const DockAbstractAppIcon = GObject.registerClass({
         });
         this.notify('urgent');
 
-        // Hover and press feedback. This transforms this.icon._iconBin -- a
-        // DESCENDANT of the reactive St.Button -- and never the button itself
-        // or its DashItemContainer. That distinction is the whole feature:
-        // measured on Clutter 18, a fixed stage point picked a DIFFERENT icon
-        // once the reactive actor was translated or scaled, while the same
-        // transform on a non-reactive child left picking exactly where the
-        // layout put it. Transforming the reactive side is what made an
-        // earlier hover-magnification prototype tremble, mis-target and fight
-        // its own leave handler. _iconBin is upstream-private, but the urgent
-        // wiggle above already depends on it, so this adds no new coupling --
-        // and it uses the same (0.5, 0.5) pivot, so the two never fight over
-        // it.
-        //
-        // Driven off St.Button's own `hover` and `pressed` properties rather
-        // than button-press/release events: measured here, St.Button claims the
-        // press through a Clutter 18 gesture, so `button-release-event` never
-        // reaches a handler on the actor and the icon stayed shrunk after every
-        // click. The properties are maintained by St.Button whatever route the
-        // events take, including when a press turns into a drag.
+        // Hover and press feedback transforms this.icon._iconBin (non-reactive
+        // child) so picking stays anchored where layout puts the button.
         this._signalsHandler.add(this, 'notify::hover', () => this._updateIconMotion());
         this._signalsHandler.add(this, 'notify::pressed', () => this._updateIconMotion());
-
-        this._progressOverlayArea = null;
-        this._progress = 0;
 
         [
             'apply-custom-theme',
@@ -335,10 +303,20 @@ export const DockAbstractAppIcon = GObject.registerClass({
         });
 
         this._updateState();
-        this._numberOverlay();
 
         this._previewMenuManager = null;
         this._previewMenu = null;
+    }
+
+    _syncMonitorIsolation() {
+        this._signalsHandler.removeWithLabel(Labels.ISOLATE_MONITORS);
+        if (Docking.DockManager.settings.isolateMonitors &&
+            Main.layoutManager.monitors.length > 1) {
+            this._signalsHandler.addWithLabel(Labels.ISOLATE_MONITORS,
+                global.display,
+                'window-entered-monitor',
+                this._onWindowEntered.bind(this));
+        }
     }
 
     _createIcon(size) {
@@ -356,56 +334,78 @@ export const DockAbstractAppIcon = GObject.registerClass({
         return actor;
     }
 
-    // The inherited animateLaunch() is GNOME's OVERVIEW feedback: it clones the
-    // icon, scales the clone up and fades it out. In the overview the original
-    // is going away, so that reads correctly; on a dock the icon stays exactly
-    // where it is, so the same animation reads as the icon vanishing rather
-    // than as the app starting. A bounce is the dock idiom, and it falls out
-    // of the motion tokens exactly -- no overshoot curve, so no
-    // motion-exception.
-    //
-    // Bounces the float layer: the icon has to clear the dock to read as a
-    // launch, and only the floating copy can leave the dock (see FloatLayer).
-    // The indicator dots stay in the dock, so the icon hops over them.
+    // Ballistic gravity launch bounce on the floating copy so the icon clears
+    // the dock edge over its running indicators, with continuous re-click
+    // impulse and subtle landing squash. Lazy timeline stops immediately at
+    // rest for 0 idle frames.
     animateLaunch() {
-        // Reduced motion gets no bounce at all rather than an instant one: a
-        // bounce with no duration is not feedback, it is a no-op with extra
-        // steps.
         if (!animationsEnabled() || !this._ensureFloat())
             return;
 
-        // The label sits just past the (possibly magnified) icon, right where
-        // the bounce goes; the click has already answered what it said.
         this.get_parent()?.hideLabel?.();
+        triggerLaunchBounce(this._launchBounce);
+        this._syncFloat(false);
 
+        if (!this._launchTimeline) {
+            this._launchTimeline = new Clutter.Timeline({
+                actor: this._floatLayer,
+                duration: 1000,
+                repeat_count: -1,
+            });
+            this._launchTimeline.connectObject('new-frame', timeline => {
+                if (this._floatGone || !animationsEnabled()) {
+                    this._stopLaunchBounce();
+                    return;
+                }
+                const now = GLib.get_monotonic_time();
+                const slowDown = St.Settings.get().slow_down_factor || 1;
+                const elapsed = this._launchLastTime
+                    ? (now - this._launchLastTime) / 1000 / slowDown
+                    : timeline.get_delta();
+                this._launchLastTime = now;
+                const dtMs = Math.min(Math.max(1, elapsed), 100);
+                this._applyLaunchFrame(stepLaunchBounce(this._launchBounce, dtMs));
+            }, this);
+        }
+
+        if (!this._launchTimeline.is_playing()) {
+            this._launchLastTime = GLib.get_monotonic_time();
+            this._launchTimeline.start();
+        }
+    }
+
+    _applyLaunchFrame({height, scaleAcross, scaleLift, active}) {
         const layer = this._floatLayer;
+        if (!layer || this._floatGone) {
+            this._stopLaunchBounce();
+            return;
+        }
         const [dx, dy] = ICON_LIFT_VECTOR[Utils.getPosition()] ??
             ICON_LIFT_VECTOR[St.Side.BOTTOM];
-        const size = this.icon.iconSize || this.icon._iconBin.height;
+        const size = this.icon?.iconSize || this.icon?._iconBin?.height || 0;
+        const offset = height * size;
+        layer.translation_x = offset * dx;
+        layer.translation_y = offset * dy;
+        this._launchScaleAcross = scaleAcross;
+        this._launchScaleLift = scaleLift;
 
-        // A second launch mid-bounce restarts from wherever the icon currently
-        // is. remove_all_transitions() suppresses the old arc's onComplete, so
-        // two arcs cannot both be scheduling the next leg.
-        layer.remove_all_transitions();
-        const hop = index => {
-            const leg = ICON_LAUNCH_HOPS[index];
-            if (!leg)
-                return;
-            layer.ease({
-                translation_x: leg.height * size * dx,
-                translation_y: leg.height * size * dy,
-                duration: leg.rise,
-                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-                onComplete: () => layer.ease({
-                    translation_x: 0,
-                    translation_y: 0,
-                    duration: leg.fall,
-                    mode: Clutter.AnimationMode.EASE_IN_CUBIC,
-                    onComplete: () => hop(index + 1),
-                }),
-            });
-        };
-        hop(0);
+        if (!active)
+            this._stopLaunchBounce();
+        else
+            this._syncFloat(false);
+    }
+
+    _stopLaunchBounce() {
+        this._launchLastTime = 0;
+        this._launchTimeline?.stop();
+        resetLaunchBounce(this._launchBounce);
+        this._launchScaleAcross = 1;
+        this._launchScaleLift = 1;
+        if (this._floatLayer && !this._floatGone) {
+            this._floatLayer.translation_x = 0;
+            this._floatLayer.translation_y = 0;
+            this._syncFloat(false);
+        }
     }
 
     // Magnification (dash.js) sets the scale; the floating clone paints it,
@@ -419,6 +419,11 @@ export const DockAbstractAppIcon = GObject.registerClass({
         if (scale > 1 && !this._floatLayer)
             this._ensureFloat();
         this._syncFloat(false);
+    }
+
+    syncFloatFromStrip() {
+        if (this._floatLayer?.visible && !this._floatGone)
+            this._syncFloat(true);
     }
 
     _ensureFloat() {
@@ -436,11 +441,8 @@ export const DockAbstractAppIcon = GObject.registerClass({
         this._floatLayer.add_child(this._floatClone);
         Main.uiGroup.add_child(this._floatLayer);
 
-        // The animations write these; floating starts and ends with them.
+        // Attention bounce writes clone translations; floating starts and ends with them.
         const sync = () => this._syncFloat(false);
-        this._floatLayer.connectObject(
-            'notify::translation-x', sync,
-            'notify::translation-y', sync, this);
         this._floatClone.connectObject(
             'notify::translation-x', sync,
             'notify::translation-y', sync, this);
@@ -453,23 +455,27 @@ export const DockAbstractAppIcon = GObject.registerClass({
         return this._floatLayer;
     }
 
-    // The copy follows the bin through every layout change between it and the
-    // ui group: magnification widening its neighbours, the dock re-centring
-    // as it grows, the dock sliding in and out. Connected only while floating
-    // so resting icons hold zero ancestor listeners.
+    // Track only the signals that can actually shift the icon's stage pose:
+    // iconBin's own transforms + allocation on ancestors up to Main.uiGroup.
+    // Strip subpixel translations push directly via syncFloatFromStrip().
     _connectFloatChain() {
         this._disconnectFloatChain();
         const iconBin = this.icon?._iconBin;
+        if (!iconBin)
+            return;
         const sync = () => {
             if (this._floatLayer?.visible)
                 this._syncFloat();
         };
-        for (let actor = iconBin; actor && actor !== Main.uiGroup; actor = actor.get_parent()) {
-            actor.connectObject(
-                'notify::allocation', sync,
-                'notify::translation-x', sync,
-                'notify::translation-y', sync,
-                'notify::scale-x', sync, this._floatChainToken);
+        iconBin.connectObject(
+            'notify::allocation', sync,
+            'notify::translation-x', sync,
+            'notify::translation-y', sync,
+            'notify::scale-x', sync, this._floatChainToken);
+        this._floatChain.push(iconBin);
+
+        for (let actor = iconBin.get_parent(); actor && actor !== Main.uiGroup; actor = actor.get_parent()) {
+            actor.connectObject('notify::allocation', sync, this._floatChainToken);
             this._floatChain.push(actor);
         }
     }
@@ -503,6 +509,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
             return;
 
         const floating = this.mapped && (this._magnifyScale > 1 ||
+            this._launchBounce.active ||
             layer.translation_x !== 0 || layer.translation_y !== 0 ||
             clone.translation_x !== 0 || clone.translation_y !== 0);
         const visibilityChanged = floating !== layer.visible;
@@ -524,9 +531,13 @@ export const DockAbstractAppIcon = GObject.registerClass({
             this.icon.opacity = floating ? 0 : 255;
         }
         if (floating) {
-            const scale = this._magnifyScale * iconBin.scale_x;
-            if (clone.scale_x !== scale)
-                clone.set_scale(scale, scale);
+            const baseScale = this._magnifyScale * iconBin.scale_x;
+            const pos = Utils.getPosition();
+            const isHorizontal = pos === St.Side.TOP || pos === St.Side.BOTTOM;
+            const scaleX = baseScale * (isHorizontal ? this._launchScaleAcross : this._launchScaleLift);
+            const scaleY = baseScale * (isHorizontal ? this._launchScaleLift : this._launchScaleAcross);
+            if (clone.scale_x !== scaleX || clone.scale_y !== scaleY)
+                clone.set_scale(scaleX, scaleY);
             // A custom transform replaces the layer's normal translation.
             // Include the launch bounce here so it still composes with the
             // clone's magnification and attention animation.
@@ -559,42 +570,114 @@ export const DockAbstractAppIcon = GObject.registerClass({
         this._floatY = y;
     }
 
-    _updateIconMotion() {
+    _getHoverTargets() {
+        const {settings} = Docking.DockManager;
+        const magnifying = settings.magnifyIcons && !settings.iconSizeFixed;
+        return {
+            hovered: this.hover && !magnifying,
+            pressed: this.pressed,
+        };
+    }
+
+    _applyIconSpringPose(scale, lift) {
         const iconBin = this.icon?._iconBin;
         if (!iconBin)
             return;
-
-        // Magnification already answers hover, so while it is on only the
-        // press shrink plays; the floating clone multiplies it into the
-        // magnified scale (see _syncFloat).
-        const {settings} = Docking.DockManager;
-        const magnifying = settings.magnifyIcons && !settings.iconSizeFixed;
-        const {scale, lift} = Motion.planIconMotion({
-            hovered: this.hover && !magnifying,
-            pressed: this.pressed,
-        });
         const [dx, dy] = ICON_LIFT_VECTOR[Utils.getPosition()] ??
             ICON_LIFT_VECTOR[St.Side.BOTTOM];
-        // motion_easing is reversible: taking on a state is an enter, returning
-        // to rest is an exit.
-        const resting = scale === 1 && lift === 0;
-
         iconBin.set_pivot_point(0.5, 0.5);
-        iconBin.ease({
-            scale_x: scale,
-            scale_y: scale,
-            translation_x: lift * dx,
-            translation_y: lift * dy,
-            // ease() applies Shell's slow-down factor itself; only the reduced
-            // motion case zeroes the base duration (motion_ms.reduced).
-            duration: animationsEnabled() ? ICON_MOTION_TIME : 0,
-            mode: resting
-                ? Clutter.AnimationMode.EASE_IN_CUBIC
-                : Clutter.AnimationMode.EASE_OUT_CUBIC,
-        });
+        if (iconBin.scale_x !== scale || iconBin.scale_y !== scale)
+            iconBin.set_scale(scale, scale);
+        const tx = lift * dx;
+        const ty = lift * dy;
+        if (iconBin.translation_x !== tx || iconBin.translation_y !== ty)
+            iconBin.set_translation(tx, ty, 0);
+    }
+
+    _updateIconMotion() {
+        const iconBin = this.icon?._iconBin;
+        if (!iconBin || this._floatGone)
+            return;
+
+        const targets = this._getHoverTargets();
+        if (!animationsEnabled()) {
+            this._hoverLastTime = 0;
+            this._hoverTimeline?.stop();
+            const {scale, lift} = stepIconHoverSpring(this._hoverSpring, {
+                ...targets,
+                dtMs: 0,
+                durationMs: 0,
+            });
+            this._applyIconSpringPose(scale, lift);
+            return;
+        }
+
+        if (!iconHoverSpringNeedsFrame(this._hoverSpring, targets)) {
+            this._hoverLastTime = 0;
+            this._hoverTimeline?.stop();
+            return;
+        }
+
+        if (!this._hoverTimeline) {
+            this._hoverTimeline = new Clutter.Timeline({
+                actor: iconBin,
+                duration: 1000,
+                repeat_count: -1,
+            });
+            this._hoverTimeline.connectObject('new-frame', timeline => {
+                if (this._floatGone) {
+                    timeline.stop();
+                    return;
+                }
+                const now = GLib.get_monotonic_time();
+                const slowDown = St.Settings.get().slow_down_factor || 1;
+                const elapsed = this._hoverLastTime
+                    ? (now - this._hoverLastTime) / 1000 / slowDown
+                    : timeline.get_delta();
+                this._hoverLastTime = now;
+                const dtMs = Math.min(Math.max(1, elapsed), 100);
+                const durationMs = animationsEnabled() ? ICON_SPRING_DURATION_MS : 0;
+                const {scale, lift, active} = stepIconHoverSpring(this._hoverSpring, {
+                    ...this._getHoverTargets(),
+                    dtMs,
+                    durationMs,
+                });
+                this._applyIconSpringPose(scale, lift);
+                if (!active) {
+                    this._hoverLastTime = 0;
+                    timeline.stop();
+                }
+            }, this);
+        }
+
+        if (!this._hoverTimeline.is_playing()) {
+            this._hoverLastTime = GLib.get_monotonic_time();
+            this._hoverTimeline.start();
+        }
+    }
+
+    _cancelIconGeometryLater() {
+        if (this._iconGeometryLaterId) {
+            global.compositor.get_laters().remove(this._iconGeometryLaterId);
+            this._iconGeometryLaterId = 0;
+        }
     }
 
     _onDestroy() {
+        this._floatGone = true;
+        this._cancelIconGeometryLater();
+        this._hoverLastTime = 0;
+        this._hoverTimeline?.stop();
+        this._hoverTimeline = null;
+        this._launchLastTime = 0;
+        this._launchTimeline?.stop();
+        this._launchTimeline = null;
+        resetLaunchBounce(this._launchBounce);
+        this._disconnectFloatChain();
+        this._floatLayer?.destroy();
+        this._floatLayer = null;
+        this._floatClone = null;
+
         super._onDestroy();
 
         if (this._optionalScrollCycleWindowsDeadTimeId) {
@@ -631,19 +714,12 @@ export const DockAbstractAppIcon = GObject.registerClass({
         if (!this.running)
             return Clutter.EVENT_PROPAGATE;
 
-        if (this._optionalScrollCycleWindowsDeadTimeId) {
+        if (this._optionalScrollCycleWindowsDeadTimeId)
             return Clutter.EVENT_PROPAGATE;
-        } else {
-            this._optionalScrollCycleWindowsDeadTimeId = GLib.timeout_add(
-                GLib.PRIORITY_DEFAULT, 250, () => {
-                    this._optionalScrollCycleWindowsDeadTimeId = 0;
-                    return GLib.SOURCE_REMOVE;
-                });
-        }
 
         let direction = null;
 
-        switch (scrollEvent.direction) {
+        switch (scrollEvent.get_scroll_direction()) {
         case Clutter.ScrollDirection.UP:
             direction = Meta.MotionDirection.UP;
             break;
@@ -651,14 +727,23 @@ export const DockAbstractAppIcon = GObject.registerClass({
             direction = Meta.MotionDirection.DOWN;
             break;
         case Clutter.ScrollDirection.SMOOTH: {
-            const [, dy] = Clutter.get_current_event().get_scroll_delta();
+            const [, dy] = scrollEvent.get_scroll_delta();
             if (dy < 0)
                 direction = Meta.MotionDirection.UP;
             else if (dy > 0)
                 direction = Meta.MotionDirection.DOWN;
-        }
             break;
         }
+        }
+
+        if (direction === null)
+            return Clutter.EVENT_PROPAGATE;
+
+        this._optionalScrollCycleWindowsDeadTimeId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, 250, () => {
+                this._optionalScrollCycleWindowsDeadTimeId = 0;
+                return GLib.SOURCE_REMOVE;
+            });
 
         if (!Main.overview.visible) {
             const reversed = direction === Meta.MotionDirection.UP;
@@ -766,14 +851,22 @@ export const DockAbstractAppIcon = GObject.registerClass({
     }
 
     /**
-     * Update target for minimization animation
+     * Coalesce minimization animation target updates to at most once per frame.
      */
     updateIconGeometry() {
-        // If (for unknown reason) the actor is not on the stage the reported size
-        // and position are random values, which might exceeds the integer range
-        // resulting in an error when assigned to the a rect. This is a more like
-        // a workaround to prevent flooding the system with errors.
-        if (!this.get_stage())
+        if (this._floatGone || !this.get_stage() || this._iconGeometryLaterId)
+            return;
+
+        this._iconGeometryLaterId = global.compositor.get_laters().add(
+            Meta.LaterType.BEFORE_REDRAW, () => {
+                this._iconGeometryLaterId = 0;
+                this._applyIconGeometry();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _applyIconGeometry() {
+        if (this._floatGone || !this.get_stage())
             return;
 
         let windows = this.getWindows();
@@ -798,9 +891,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
 
     notifyAppIconUpdating(monitorIndex) {
         const icon = Gio.Icon.new_for_string('action-unavailable-symbolic');
-        const {osdWindowManager} = Main;
-        const showOsd = osdWindowManager.showOne ?? osdWindowManager.show;
-        showOsd.call(osdWindowManager, monitorIndex ?? this.monitorIndex, icon,
+        Main.osdWindowManager.showOne(monitorIndex ?? this.monitorIndex, icon,
             _('%s is updating, try again later').format(this.name), null);
     }
 
@@ -848,12 +939,11 @@ export const DockAbstractAppIcon = GObject.registerClass({
     }
 
     popupMenu() {
-        this._removeMenuTimeout?.();
         this.fake_release();
-        this._draggable.fakeRelease?.();
 
         if (!this._menu) {
             this._menu = new DockAppIconMenu(this);
+            refinePopupMotion(this._menu);
             this._menu.connect('activate-window', (menu, window) => {
                 if (window) {
                     Main.activateWindow(window);
@@ -903,8 +993,6 @@ export const DockAbstractAppIcon = GObject.registerClass({
 
         this.set_hover(true);
         this._menu.popup();
-        // Removed in GNOME 50.
-        this._menuManager.ignoreRelease?.();
         this.emit('sync-tooltip');
 
         return false;
@@ -977,12 +1065,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
                     // the app is not focused
                     if (this.focused && !hasUrgentWindows || button === 2 ||
                         modifiers & Clutter.ModifierType.SHIFT_MASK) {
-                        // minimize all windows on double click and always in
-                        // the case of primary click without additional modifiers
-                        let clickCount = 0;
-                        if (event?.type() === Clutter.EventType.BUTTON_PRESS)
-                            clickCount = event.get_click_count();
-                        const allWindows = (button === 1 && !modifiers) || clickCount > 1;
+                        const allWindows = button === 1 && !modifiers;
                         this._minimizeWindow(allWindows);
                     } else {
                         this._activateAllWindows();
@@ -1001,10 +1084,8 @@ export const DockAbstractAppIcon = GObject.registerClass({
                 if (singleOrUrgentWindows && !modifiers && button === 1) {
                     const [w] = windows;
                     if (this.focused) {
-                        if (buttonAction !== clickAction.FOCUS_OR_APP_SPREAD) {
-                            // Window is raised, minimize it
-                            this._minimizeWindow(w);
-                        }
+                        // Window is raised, minimize it
+                        this._minimizeWindow(w);
                     } else {
                         // Window is minimized, raise it
                         Main.activateWindow(w);
@@ -1206,8 +1287,10 @@ export const DockAbstractAppIcon = GObject.registerClass({
         }
     }
 
-    _numberOverlay() {
-        // Add label for a Hot-Key visual aid
+    _ensureNumberOverlay() {
+        if (this._numberOverlayBin)
+            return;
+
         this._numberOverlayLabel = new St.Label();
         this._numberOverlayBin = new St.Bin({
             child: this._numberOverlayLabel,
@@ -1216,13 +1299,15 @@ export const DockAbstractAppIcon = GObject.registerClass({
             x_expand: true, y_expand: true,
         });
         this._numberOverlayLabel.add_style_class_name('number-overlay');
-        this._numberOverlayOrder = -1;
+        if (this._numberOverlayOrder > -1)
+            this._numberOverlayLabel.set_text(this._numberOverlayOrder.toString());
         this._numberOverlayBin.hide();
-
         this._iconContainer.add_child(this._numberOverlayBin);
     }
 
     updateNumberOverlay() {
+        if (!this._numberOverlayLabel)
+            return;
         // We apply an overall scale factor that might come from a HiDPI monitor.
         // Clutter dimensions are in physical pixels, but CSS measures are in logical
         // pixels, so make sure to consider the scale.
@@ -1241,15 +1326,16 @@ export const DockAbstractAppIcon = GObject.registerClass({
 
     setNumberOverlay(number) {
         this._numberOverlayOrder = number;
-        this._numberOverlayLabel.set_text(number.toString());
+        this._numberOverlayLabel?.set_text(number.toString());
     }
 
     toggleNumberOverlay(activate) {
         if (activate && this._numberOverlayOrder > -1) {
+            this._ensureNumberOverlay();
             this.updateNumberOverlay();
             this._numberOverlayBin.show();
         } else {
-            this._numberOverlayBin.hide();
+            this._numberOverlayBin?.hide();
         }
     }
 
@@ -1314,7 +1400,10 @@ export const DockAbstractAppIcon = GObject.registerClass({
         if (recentlyClickedAppLoopId > 0)
             GLib.source_remove(recentlyClickedAppLoopId);
         recentlyClickedAppLoopId = GLib.timeout_add(
-            GLib.PRIORITY_DEFAULT, MEMORY_TIME, this._resetRecentlyClickedApp);
+            GLib.PRIORITY_DEFAULT, MEMORY_TIME, () => {
+                resetRecentlyClickedApp();
+                return GLib.SOURCE_REMOVE;
+            });
 
         // If there isn't already a list of windows for the current app,
         // or the stored list is outdated, use the current windows list.
@@ -1340,18 +1429,6 @@ export const DockAbstractAppIcon = GObject.registerClass({
         const window = recentlyClickedAppWindows[index];
 
         Main.activateWindow(window);
-    }
-
-    _resetRecentlyClickedApp() {
-        if (recentlyClickedAppLoopId > 0)
-            GLib.source_remove(recentlyClickedAppLoopId);
-        recentlyClickedAppLoopId = 0;
-        recentlyClickedApp = null;
-        recentlyClickedAppWindows = null;
-        recentlyClickedAppIndex = 0;
-        recentlyClickedAppMonitor = -1;
-
-        return false;
     }
 
     getWindows() {
@@ -1559,6 +1636,8 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
             });
         }
 
+        let dynamicAnchor = null;
+
         if (!app.is_window_backed()) {
             this._appendSeparator();
 
@@ -1610,7 +1689,9 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
                 ParentalControlsManager.getDefault().shouldShowApp(app.appInfo);
 
             if (canFavorite) {
-                this._appendSeparator();
+                const sep = new PopupMenu.PopupSeparatorMenuItem();
+                this.addMenuItem(sep);
+                dynamicAnchor ??= sep;
 
                 const isFavorite = AppFavorites.getAppFavorites().isFavorite(app.get_id());
                 if (isFavorite) {
@@ -1628,10 +1709,14 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
                 }
             }
 
-            if (Shell.AppSystem.get_default().lookup_app('org.gnome.Software.desktop') &&
+            const appSystem = Shell.AppSystem.get_default();
+            const gnomeSoftware = appSystem.lookup_app('org.gnome.Software.desktop');
+            if (gnomeSoftware &&
                 this.sourceActor?.canManageFavorites === true &&
                 !this.sourceActor.getSnapName()) {
-                this._appendSeparator();
+                const sep = new PopupMenu.PopupSeparatorMenuItem();
+                this.addMenuItem(sep);
+                dynamicAnchor ??= sep;
                 const item = this._appendMenuItem(_('App Details'));
                 item.connect('activate', () => {
                     const id = app.get_id();
@@ -1653,11 +1738,12 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
             if (this.sourceActor?.canManageFavorites === true) {
                 const snapName = this.sourceActor.getSnapName();
                 const snapStore = snapName
-                    ? Shell.AppSystem.get_default().lookup_app(
-                        'snap-store_snap-store.desktop') : null;
+                    ? appSystem.lookup_app('snap-store_snap-store.desktop') : null;
 
                 if (snapStore) {
-                    this._appendSeparator();
+                    const sep = new PopupMenu.PopupSeparatorMenuItem();
+                    this.addMenuItem(sep);
+                    dynamicAnchor ??= sep;
                     const item = this._appendMenuItem(_('App Details'));
                     item.connect('activate', (_, event) => {
                         snapStore.activate_full(-1, event.get_time());
@@ -1669,20 +1755,13 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
             }
         }
 
-        // dynamic menu
+        // Insert dynamic DBusMenu quicklist section cleanly before the
+        // favorites / details tail, regardless of which items were populated.
         const items = this._getMenuItems();
-        let i = items.length;
-        if (Shell.AppSystem.get_default().lookup_app('org.gnome.Software.desktop'))
-            i -= 2;
-
-        if (global.settings.is_writable('favorite-apps'))
-            i -= 2;
-
-        if (i < 0)
-            i = 0;
-
+        const anchorIndex = dynamicAnchor ? items.indexOf(dynamicAnchor) : -1;
+        const dynamicIndex = anchorIndex >= 0 ? anchorIndex : items.length;
         const dynamicSection = new PopupMenu.PopupMenuSection();
-        this.addMenuItem(dynamicSection, i);
+        this.addMenuItem(dynamicSection, dynamicIndex);
         this.emit('dynamic-section-changed', dynamicSection);
 
         // quit menu
@@ -1823,40 +1902,25 @@ export function getInterestingWindows(windows, monitorIndex) {
 }
 
 /**
- * A ShowAppsIcon improved class.
- *
- * - set label position based on dash orientation
- *   Note: we are am reusing most machinery of the appIcon class.
- * - implement a popupMenu based on the AppIcon code
- *   Note: we are reusing most machinery of the appIcon class)
- *
+ * ShowAppsIcon subclass with orientation-aware hover label and native
+ * Clutter 18 context-menu gestures (no AppDisplay.AppIcon prototype borrows).
  */
-
 export const DockShowAppsIcon = GObject.registerClass({
     Signals: {
         'menu-state-changed': {param_types: [GObject.TYPE_BOOLEAN]},
         'sync-tooltip': {},
     },
-}
-, class DockShowAppsIcon extends Dash.ShowAppsIcon {
+}, class DockShowAppsIcon extends Dash.ShowAppsIcon {
     _init(position) {
         super._init();
 
-        // Re-use appIcon methods
-        const {prototype: appIconPrototype} = AppDisplay.AppIcon;
         this.toggleButton.y_expand = false;
-        this.toggleButton.connect('popup-menu', () =>
-            appIconPrototype._onKeyboardPopupMenu.call(this));
-        this.toggleButton.connect('clicked', () =>
-            this._removeMenuTimeout());
-
+        this.toggleButton.connect('popup-menu', () => {
+            this.popupMenu();
+            this._menu?.actor.navigate_focus(null, St.DirectionType.TAB_FORWARD, false);
+            return true;
+        });
         this.reactive = true;
-        this.toggleButton.popupMenu = (...args) =>
-            this.popupMenu(...args);
-        this.toggleButton._setPopupTimeout = (...args) =>
-            this._setPopupTimeout(...args);
-        this.toggleButton._removeMenuTimeout = (...args) =>
-            this._removeMenuTimeout(...args);
 
         Utils.deferActorDestroy(this.label);
         trackItemDestroyed(this);
@@ -1866,74 +1930,6 @@ export const DockShowAppsIcon = GObject.registerClass({
 
         this._menu = null;
         this._menuManager = new PopupMenu.PopupMenuManager(this);
-        this._menuTimeoutId = 0;
-
-        this._maybeEnablePopupGestures();
-    }
-
-    _createIcon(size) {
-        this._iconActor = super._createIcon(size);
-        this._iconActor.fallbackIconName = this._iconActor.iconName;
-        this._iconActor.fallbackGicon = this._iconActor.gicon;
-        this._iconActor.iconName = `view-app-grid-${Main.sessionMode.currentMode}-symbolic`;
-        return this._iconActor;
-    }
-
-    vfunc_leave_event(...args) {
-        return AppDisplay.AppIcon.prototype.vfunc_leave_event.call(
-            this.toggleButton, ...args);
-    }
-
-    vfunc_button_press_event(...args) {
-        try {
-            // TODO: Drop this when not supporting GNOME 48 (and older) anymore.
-            return AppDisplay.AppIcon.prototype.vfunc_button_press_event.call(
-                this.toggleButton, ...args);
-        } catch {
-            return Clutter.EVENT_PROPAGATE;
-        }
-    }
-
-    vfunc_touch_event(...args) {
-        try {
-            // TODO: Drop this when not supporting GNOME 48 (and older) anymore.
-            return AppDisplay.AppIcon.prototype.vfunc_touch_event.call(
-                this.toggleButton, ...args);
-        } catch {
-            return Clutter.EVENT_PROPAGATE;
-        }
-    }
-
-    showLabel(...args) {
-        itemShowLabel.call(this, ...args);
-    }
-
-    setForcedHighlight(...args) {
-        AppDisplay.AppIcon.prototype.setForcedHighlight.call(this, ...args);
-    }
-
-    _onMenuPoppedDown(...args) {
-        AppDisplay.AppIcon.prototype._onMenuPoppedDown.call(this, ...args);
-    }
-
-    _setPopupTimeout(...args) {
-        AppDisplay.AppIcon.prototype._setPopupTimeout.call(this, ...args);
-    }
-
-    _removeMenuTimeout(...args) {
-        AppDisplay.AppIcon.prototype._removeMenuTimeout?.call(this, ...args);
-    }
-
-    _hasPopupMenu() {
-        return Docking.DockManager.extension.uuid !== 'ubuntu-dock@ubuntu.com';
-    }
-
-    _maybeEnablePopupGestures() {
-        if (!this._hasPopupMenu())
-            return;
-
-        if (!Clutter.LongPressGesture || !Clutter.ClickGesture)
-            return;
 
         const longPressGesture = new Clutter.LongPressGesture();
         longPressGesture.connect('recognize', () => this.popupMenu());
@@ -1945,18 +1941,39 @@ export const DockShowAppsIcon = GObject.registerClass({
         });
         rightClickGesture.connect('recognize', () => this.popupMenu());
         this.add_action(rightClickGesture);
+
+        this.connect('destroy', () => {
+            if (this._menu) {
+                PopupMenuUtils.close(this._menu, {animate: false});
+                this._menu = null;
+            }
+        });
+    }
+
+    _createIcon(size) {
+        this._iconActor = super._createIcon(size);
+        this._iconActor.fallbackIconName = this._iconActor.iconName;
+        this._iconActor.fallbackGicon = this._iconActor.gicon;
+        this._iconActor.iconName = `view-app-grid-${Main.sessionMode.currentMode}-symbolic`;
+        return this._iconActor;
+    }
+
+    showLabel(...args) {
+        itemShowLabel.call(this, ...args);
+    }
+
+    _onMenuPoppedDown() {
+        this.toggleButton.sync_hover();
+        this.emit('menu-state-changed', false);
     }
 
     popupMenu() {
-        if (!this._hasPopupMenu())
-            return false;
-
-        this._removeMenuTimeout();
         this.toggleButton.fake_release();
 
         if (!this._menu) {
             this._menu = new DockShowAppsIconMenu(this);
-            this._menu.connect('open-state-changed', (menu, isPoppedUp) => {
+            refinePopupMotion(this._menu);
+            this._menu.connect('open-state-changed', (_menu, isPoppedUp) => {
                 if (!isPoppedUp)
                     this._onMenuPoppedDown();
             });
@@ -1973,8 +1990,6 @@ export const DockShowAppsIcon = GObject.registerClass({
 
         this.toggleButton.set_hover(true);
         this._menu.popup();
-        // Removed in GNOME 50.
-        this._menuManager.ignoreRelease?.();
         this.emit('sync-tooltip');
 
         return false;
@@ -2028,6 +2043,8 @@ export function itemShowLabel() {
     this.label.show();
 
     const [x, y] = itemPlaceLabel.call(this);
+    this._lastLabelX = x;
+    this._lastLabelY = y;
     this.label.remove_all_transitions();
     this.label.set_position(x, y);
     this.label.ease({

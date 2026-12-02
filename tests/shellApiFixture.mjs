@@ -9,12 +9,9 @@ export function makeCompatibleShellApi({dummy = false} = {}) {
     Object.assign(AppIcon.prototype, prototypeWith([
         '_init',
         '_onDestroy',
-        '_onKeyboardPopupMenu',
         '_updateDotStyle',
         'activate',
         'shouldShowTooltip',
-        'vfunc_leave_event',
-        'setForcedHighlight',
         '_onMenuPoppedDown',
     ]));
 
