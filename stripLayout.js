@@ -15,7 +15,9 @@
  * @property {string} id unique slot identifier
  * @property {string} kind slot kind ('app' | 'separator' | 'location' | 'custom')
  * @property {number} restSize natural resting size along dock axis (px)
- * @property {number} presence animated presence in [0, 1]
+ * @property {number} [marginStart] non-scaling start CSS margin (px)
+ * @property {number} [marginEnd] non-scaling end CSS margin (px)
+ * @property {number | {value: number}} presence animated presence in [0, 1]
  * @property {boolean} magnifiable whether magnification scales this slot
  * @property {boolean} [removing] true if exiting
  * @property {boolean} [favorite] true if in favorites zone
@@ -29,6 +31,8 @@
  * @property {number} restStart resting start coordinate along strip (0..restTotal)
  * @property {number} restCenter resting center coordinate along strip
  * @property {number} baseSize resting size * presence
+ * @property {number} marginStart scaled-by-presence start margin (px)
+ * @property {number} marginEnd scaled-by-presence end margin (px)
  * @property {number} scale computed magnification scale (>= 1)
  * @property {number} x live floating-point start coordinate along strip (0..liveTotal)
  * @property {number} allocSize live floating-point axis size (baseSize * scale)
@@ -49,6 +53,12 @@
  * @property {{index: number, x: number, width: number}} dropGapRect live drop gap geometry
  */
 
+/**
+ * Clamp a scalar into [0, 1].
+ *
+ * @param {number} value raw number
+ * @returns {number}
+ */
 function clamp01(value) {
     if (!Number.isFinite(value))
         return 0;
@@ -58,8 +68,8 @@ function clamp01(value) {
 /**
  * Compute one complete frame of dock strip geometry.
  *
- * @param {object} params solver inputs
- * @param {LayoutSlotInput[]} params.slots ordered logical slots
+ * @param {object} [params] solver inputs
+ * @param {LayoutSlotInput[]} [params.slots] ordered logical slots
  * @param {number} [params.spacing] CSS spacing between adjacent visible slots (px)
  * @param {boolean} [params.rtl] true when horizontal axis runs right-to-left
  * @param {number} [params.anchor] fixed growth anchor in [0, 1] (0.5 centered)
@@ -90,9 +100,11 @@ export function computeStripLayout({
     const count = slots.length;
     const safeSpacing = Number.isFinite(spacing) && spacing > 0 ? spacing : 0;
     const safeAnchor = clamp01(Number.isFinite(anchor) ? anchor : 0.5);
-    const gapWidth = Number.isFinite(dropGap?.width) && dropGap.width > 0 ? dropGap.width : 0;
-    const gapIndex = gapWidth > 0 && Number.isInteger(dropGap?.index) && dropGap.index >= 0
-        ? Math.min(dropGap.index, count) : -1;
+    const rawGapWidth = dropGap?.width ?? 0;
+    const rawGapIndex = dropGap?.index ?? -1;
+    const gapWidth = Number.isFinite(rawGapWidth) && rawGapWidth > 0 ? rawGapWidth : 0;
+    const gapIndex = gapWidth > 0 && Number.isInteger(rawGapIndex) && rawGapIndex >= 0
+        ? Math.min(rawGapIndex, count) : -1;
 
     const visualOrder = new Array(count);
     for (let v = 0; v < count; v++)
@@ -106,8 +118,9 @@ export function computeStripLayout({
 
     // Visual insertion slot boundary: in LTR the gap sits BEFORE logical index `gapIndex`;
     // in RTL logical index `gapIndex` is visually at `count - gapIndex`.
-    const visualGapSlot = gapIndex >= 0
-        ? (rtl ? count - gapIndex : gapIndex) : -1;
+    let visualGapSlot = -1;
+    if (gapIndex >= 0)
+        visualGapSlot = rtl ? count - gapIndex : gapIndex;
 
     let cursor = 0;
     let prevPresence = 0;
@@ -136,11 +149,18 @@ export function computeStripLayout({
             ? slot.presence.value : slot.presence;
         const presence = clamp01(rawPresence);
         const restSize = Number.isFinite(slot.restSize) && slot.restSize > 0 ? slot.restSize : 0;
+        const rawMarginStart = slot.marginStart ?? 0;
+        const rawMarginEnd = slot.marginEnd ?? 0;
+        const marginStart = Number.isFinite(rawMarginStart) && rawMarginStart > 0
+            ? rawMarginStart : 0;
+        const marginEnd = Number.isFinite(rawMarginEnd) && rawMarginEnd > 0
+            ? rawMarginEnd : 0;
         const baseSize = restSize * presence;
 
         if (hasPrev && presence > 0)
             cursor += Math.min(prevPresence, presence) * safeSpacing;
 
+        cursor += marginStart * presence;
         presences[idx] = presence;
         baseSizes[idx] = baseSize;
         restStarts[idx] = cursor;
@@ -149,13 +169,13 @@ export function computeStripLayout({
         if (slot.magnifiable && presence > 0.001) {
             if (magCount === 0) {
                 firstMagCenter = restCenters[idx];
-                firstMagSize = restSize + safeSpacing;
+                firstMagSize = restSize + marginStart + marginEnd + safeSpacing;
             }
             lastMagCenter = restCenters[idx];
             magCount++;
         }
 
-        cursor += baseSize;
+        cursor += baseSize + marginEnd * presence;
         if (presence > 0) {
             hasPrev = true;
             prevPresence = presence;
@@ -165,7 +185,8 @@ export function computeStripLayout({
     const restTotal = cursor;
 
     // Derive reference pitch for magnification falloff reach.
-    let pitch = Number.isFinite(magnify?.pitch) && magnify.pitch > 0 ? magnify.pitch : 0;
+    const rawPitch = magnify?.pitch ?? 0;
+    let pitch = Number.isFinite(rawPitch) && rawPitch > 0 ? rawPitch : 0;
     if (!(pitch > 0)) {
         if (magCount > 1 && gapWidth === 0)
             pitch = Math.abs(lastMagCenter - firstMagCenter) / (magCount - 1);
@@ -236,25 +257,35 @@ export function computeStripLayout({
             break;
 
         const idx = visualOrder[v];
+        const slot = slots[idx];
         const presence = presences[idx];
         const baseSize = baseSizes[idx];
+        const rawMarginStart = slot.marginStart ?? 0;
+        const rawMarginEnd = slot.marginEnd ?? 0;
+        const marginStart = Number.isFinite(rawMarginStart) && rawMarginStart > 0
+            ? rawMarginStart : 0;
+        const marginEnd = Number.isFinite(rawMarginEnd) && rawMarginEnd > 0
+            ? rawMarginEnd : 0;
         const scale = scales[idx];
         const allocSize = baseSize * scale;
 
         if (hasPrev && presence > 0)
             liveCursor += Math.min(prevPresence, presence) * safeSpacing;
 
+        liveCursor += marginStart * presence;
         const x = liveCursor;
         const center = x + allocSize / 2;
         const offset = startOffset + center - restCenters[idx];
 
         items[idx] = {
-            id: slots[idx].id,
+            id: slot.id,
             logicalIndex: idx,
             visualIndex: v,
             restStart: restStarts[idx],
             restCenter: restCenters[idx],
             baseSize,
+            marginStart: marginStart * presence,
+            marginEnd: marginEnd * presence,
             scale,
             x,
             allocSize,
@@ -263,7 +294,7 @@ export function computeStripLayout({
             presence,
         };
 
-        liveCursor += allocSize;
+        liveCursor += allocSize + marginEnd * presence;
         if (presence > 0) {
             hasPrev = true;
             prevPresence = presence;

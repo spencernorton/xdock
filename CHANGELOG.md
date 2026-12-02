@@ -4,6 +4,10 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+- Replace GNOME Shell's `Dash.Dash` prototype delegation, `St.BoxLayout` strip, and `DragPlaceholderItem` actors in `dash.js` with a self-contained `DockStripLayout` (`Clutter.LayoutManager`) backed by pure ESM core modules (`stripSprings.js`, `stripLayout.js`, `stripStore.js`) featuring analytical critically-damped springs, a virtual drag-insertion gap with atomic drop handoff, and a pluggable `SlotProvider` registry.
+- Fix the drag-and-drop spacing and magnification glitch when dragging or cancelling an app from the Applications launcher onto a magnifying dock, with native Shell regression coverage.
+- Skip redundant `Main.layoutManager._queueUpdateRegions()` strut recomputation during transient dock magnification.
+
 ## 2.6.0 — 2026-11-28
 
 - Add opt-in live pill glass finish (`dock-glass-mode = 'live'`) using pure-Cogl hollow 3-layer analytic SDF shadows, subtle bevel rim highlight, dark outer contour, continuous squircle corners with `gnome-rounded-blur`, and autohide GPU target release, while keeping `0` idle frames.

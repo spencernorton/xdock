@@ -5,16 +5,16 @@ import {
     createSpring,
     isSpringSettled,
     snapSpring,
-    stepSpring,
+    stepSpring
 } from '../stripSprings.js';
 import {
     computeStripLayout,
     hitTestStrip,
-    resolveDropIndex,
+    resolveDropIndex
 } from '../stripLayout.js';
 import {
     SlotKind,
-    StripStore,
+    StripStore
 } from '../stripStore.js';
 
 function makeApps(count, size = 60) {
@@ -253,4 +253,30 @@ test('pluggable SlotProvider integrates custom slots seamlessly into layout and 
     const sepItem = layout.items.find(i => i.id === 'sep:main');
     assert.ok(customItem && customItem.scale > 1.3, 'custom slot magnifies automatically');
     assert.equal(sepItem?.scale, 1, 'separator stays unmagnified');
+});
+
+test('CSS margins stay constant during magnification while only content size scales', () => {
+    const slots = [
+        {id: 'a0', kind: SlotKind.APP, favorite: true, magnifiable: true, restSize: 60, marginStart: 0, marginEnd: 2, presence: 1},
+        {id: 'a1', kind: SlotKind.APP, favorite: true, magnifiable: true, restSize: 60, marginStart: 2, marginEnd: 2, presence: 1},
+        {id: 'a2', kind: SlotKind.APP, favorite: true, magnifiable: true, restSize: 60, marginStart: 2, marginEnd: 0, presence: 1},
+    ];
+    const rest = computeStripLayout({slots, spacing: 0, magnify: {enabled: false}});
+    // 60 + 2 + 2 + 60 + 2 + 2 + 60 = 188
+    assert.equal(rest.restTotal, 188);
+    assert.equal(rest.pitch, 64);
+
+    const mag = computeStripLayout({
+        slots,
+        spacing: 0,
+        pointer: {axis: rest.items[1].restCenter, influence: 1},
+        magnify: {enabled: true, maxScale: 1.6, rangeFactor: 2.5},
+    });
+    // Middle icon content scales 60 -> 96 (not 64 -> 102.4); margins remain 2 + 2.
+    assert.ok(Math.abs(mag.items[1].allocSize - 96) < 0.01);
+    assert.equal(mag.items[1].marginStart, 2);
+    assert.equal(mag.items[1].marginEnd, 2);
+    // Exact gap between item 0 content end and item 1 content start is marginEnd(2) + marginStart(2) = 4px.
+    const interSlotGap = mag.items[1].x - (mag.items[0].x + mag.items[0].allocSize);
+    assert.ok(Math.abs(interSlotGap - 4) < 0.001, `expected 4px unscaled margin gap, got ${interSlotGap}`);
 });

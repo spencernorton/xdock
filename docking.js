@@ -489,9 +489,13 @@ const XDock = GObject.registerClass({
 
         // Since the actor is not a topLevel child and its parent is now not added to the Chrome,
         // the allocation change of the parent container (slide in and slideout) doesn't trigger
-        // anymore an update of the input regions. Force the update manually.
-        this.connect('notify::allocation',
-            Main.layoutManager._queueUpdateRegions.bind(Main.layoutManager));
+        // anymore an update of the input regions. Force the update manually, except during
+        // transient magnification sweeps so hover never recomputes workspace struts per frame.
+        this.connect('notify::allocation', () => {
+            if (this.dash?.isMagnifying)
+                return;
+            Main.layoutManager._queueUpdateRegions();
+        });
 
 
         // Since Clutter has no longer ClutterAllocationFlags,

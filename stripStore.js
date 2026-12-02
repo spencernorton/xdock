@@ -44,6 +44,8 @@ export const SlotKind = Object.freeze({
  * @property {boolean} [favorite] whether in reorderable favorites zone
  * @property {boolean} [magnifiable] whether slot magnifies on hover
  * @property {number} restSize resting axis size in px
+ * @property {number} [marginStart] non-scaling start margin in px
+ * @property {number} [marginEnd] non-scaling end margin in px
  * @property {unknown} [meta] caller payload (e.g. app/actor metadata)
  */
 
@@ -54,6 +56,8 @@ export const SlotKind = Object.freeze({
  * @property {boolean} favorite
  * @property {boolean} magnifiable
  * @property {number} restSize
+ * @property {number} marginStart
+ * @property {number} marginEnd
  * @property {SpringState} presence
  * @property {boolean} removing
  * @property {unknown} meta
@@ -75,8 +79,8 @@ export const SlotKind = Object.freeze({
 
 const PRESENCE_EPSILON_POS = 0.002;
 const PRESENCE_EPSILON_VEL = 0.02;
-const GAP_EPSILON_POS = 0.25;
-const GAP_EPSILON_VEL = 1.0;
+const GAP_EPSILON_POS = 0.5;
+const GAP_EPSILON_VEL = 10.0;
 const POINTER_EPSILON_POS = 0.125;
 const POINTER_EPSILON_VEL = 0.5;
 const INFLUENCE_EPSILON_POS = 0.001;
@@ -174,8 +178,9 @@ export class StripStore {
         const pruned = [];
 
         // Track currently existing slots that are leaving.
-        /** @type {Map<number, StripSlot[]>} */
+        /** @type {Map<string, StripSlot[]>} */
         const exitingAfterSlot = new Map();
+        /** @type {string | null} */
         let lastSurvivingId = null;
 
         for (const slot of this.slots) {
@@ -217,6 +222,8 @@ export class StripStore {
                 slot.favorite = Boolean(desc.favorite);
                 slot.magnifiable = desc.magnifiable ?? (desc.kind !== SlotKind.SEPARATOR);
                 slot.restSize = desc.restSize;
+                slot.marginStart = desc.marginStart ?? 0;
+                slot.marginEnd = desc.marginEnd ?? 0;
                 slot.meta = desc.meta;
                 slot.removing = false;
                 if (!animate || isLanding)
@@ -226,20 +233,23 @@ export class StripStore {
             } else {
                 const startPresence = !animate || isLanding ||
                     desc.kind === SlotKind.SEPARATOR ? 1 : 0;
-                slot = {
+                const created = {
                     id: desc.id,
                     kind: desc.kind,
                     favorite: Boolean(desc.favorite),
                     magnifiable: desc.magnifiable ?? (desc.kind !== SlotKind.SEPARATOR),
                     restSize: desc.restSize,
+                    marginStart: desc.marginStart ?? 0,
+                    marginEnd: desc.marginEnd ?? 0,
                     presence: createSpring(startPresence),
                     removing: false,
                     meta: desc.meta,
                 };
                 if (startPresence < 1)
-                    slot.presence.target = 1;
-                this._byId.set(slot.id, slot);
-                added.push(slot);
+                    created.presence.target = 1;
+                slot = created;
+                this._byId.set(created.id, created);
+                added.push(created);
             }
 
             if (isLanding && this.dropGapIndex >= 0)
@@ -267,13 +277,21 @@ export class StripStore {
     /**
      * Update resting sizes of all active slots (e.g. after icon-size change).
      *
-     * @param {(slot: StripSlot) => number} sizeForSlot size resolver
+     * @param {(slot: StripSlot) => (number | {
+     *   restSize: number, marginStart?: number, marginEnd?: number
+     * })} sizeForSlot size resolver
      */
     updateSlotSizes(sizeForSlot) {
         for (const slot of this.slots) {
-            const next = sizeForSlot(slot);
-            if (Number.isFinite(next) && next > 0)
-                slot.restSize = next;
+            const measured = sizeForSlot(slot);
+            if (typeof measured === 'number') {
+                if (Number.isFinite(measured) && measured > 0)
+                    slot.restSize = measured;
+            } else if (measured && Number.isFinite(measured.restSize) && measured.restSize > 0) {
+                slot.restSize = measured.restSize;
+                slot.marginStart = measured.marginStart ?? 0;
+                slot.marginEnd = measured.marginEnd ?? 0;
+            }
         }
     }
 
@@ -377,6 +395,7 @@ export class StripStore {
 
         const insertIndex = this.drag.hoverIndex;
         this._landingAppId = appId;
+        this.holds.add('landing');
         this.drag = {
             kind: 'landing',
             appId,
@@ -390,6 +409,7 @@ export class StripStore {
      */
     finishLanding() {
         this._landingAppId = null;
+        this.holds.delete('landing');
         if (this.drag.kind === 'landing')
             this.drag = {kind: 'idle'};
         // Safety: ensure no stale virtual gap survives if favorites didn't change.
@@ -415,6 +435,7 @@ export class StripStore {
         }
 
         this._landingAppId = null;
+        this.holds.delete('landing');
         this._dropGapTargetWidth = 0;
         if (!animate || this.dropGapWidth.value <= GAP_EPSILON_POS) {
             this.dropGapIndex = -1;
@@ -508,10 +529,12 @@ export class StripStore {
             }
         }
 
-        // 2. Virtual drop-gap spring.
+        // 2. Virtual drop-gap spring (slightly tighter settling constant so the
+        // gap closes cleanly within the nominal slotDurationMs budget).
         if (this.dropGapIndex >= 0 || this.dropGapWidth.value > 0) {
+            const gapDurationMs = slotDurationMs > 0 ? slotDurationMs * 0.72 : 0;
             const gapMoving = stepSpring(
-                this.dropGapWidth, this._dropGapTargetWidth, slotDurationMs, dtMs,
+                this.dropGapWidth, this._dropGapTargetWidth, gapDurationMs, dtMs,
                 GAP_EPSILON_POS, GAP_EPSILON_VEL
             );
             if (gapMoving) {

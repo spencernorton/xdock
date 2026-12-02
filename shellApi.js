@@ -1,24 +1,5 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
-const REQUIRED_DASH_METHODS = Object.freeze([
-    '_onItemDragBegin',
-    '_onItemDragCancelled',
-    '_onItemDragEnd',
-    '_endItemDrag',
-    '_onItemDragMotion',
-    '_appIdListToHash',
-    '_queueRedisplay',
-    '_hookUpLabel',
-    '_syncLabel',
-    '_clearDragPlaceholder',
-    '_clearEmptyDropTarget',
-    'handleDragOver',
-    'acceptDrop',
-    '_onWindowDragBegin',
-    '_onWindowDragEnd',
-    '_itemMenuStateChanged',
-]);
-
 const REQUIRED_APP_ICON_METHODS = Object.freeze([
     '_init',
     '_onDestroy',
@@ -39,12 +20,13 @@ const REQUIRED_DASH_ITEM_CONTAINER_METHODS = Object.freeze([
     '_init',
     'setChild',
     'setLabelText',
-    'animateOutAndDestroy',
+    'hideLabel',
 ]);
 
 const REQUIRED_SHOW_APPS_ICON_METHODS = Object.freeze([
     '_init',
     '_createIcon',
+    'setDragApp',
 ]);
 
 const REQUIRED_OVERVIEW_METHODS = Object.freeze([
@@ -182,7 +164,6 @@ function requireAssignableProperty(missing, object, property, label) {
 
 function probeCoreShellApi(api, missing) {
     for (const path of [
-        'Dash.Dash',
         'Dash.DashIcon',
         'Dash.DashItemContainer',
         'Dash.ShowAppsIcon',
@@ -193,9 +174,6 @@ function probeCoreShellApi(api, missing) {
         'PopupMenu.PopupMenuBase',
     ])
         requireFunction(missing, api, path);
-
-    const dashPrototype = requirePath(missing, api, 'Dash.Dash.prototype');
-    requireFunctions(missing, dashPrototype, 'Dash.Dash.prototype', REQUIRED_DASH_METHODS);
 
     for (const [path, methods] of [
         ['Dash.DashIcon.prototype', REQUIRED_DASH_ICON_METHODS],

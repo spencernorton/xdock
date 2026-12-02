@@ -1,32 +1,10 @@
 const method = () => {};
 
-const dashMethods = [
-    '_onItemDragBegin',
-    '_onItemDragCancelled',
-    '_onItemDragEnd',
-    '_endItemDrag',
-    '_onItemDragMotion',
-    '_appIdListToHash',
-    '_queueRedisplay',
-    '_hookUpLabel',
-    '_syncLabel',
-    '_clearDragPlaceholder',
-    '_clearEmptyDropTarget',
-    'handleDragOver',
-    'acceptDrop',
-    '_onWindowDragBegin',
-    '_onWindowDragEnd',
-    '_itemMenuStateChanged',
-];
-
 function prototypeWith(methods) {
     return Object.fromEntries(methods.map(name => [name, method]));
 }
 
 export function makeCompatibleShellApi({dummy = false} = {}) {
-    function Dash() {}
-    Object.assign(Dash.prototype, prototypeWith(dashMethods));
-
     function AppIcon() {}
     Object.assign(AppIcon.prototype, prototypeWith([
         '_init',
@@ -51,12 +29,13 @@ export function makeCompatibleShellApi({dummy = false} = {}) {
         '_init',
         'setChild',
         'setLabelText',
-        'animateOutAndDestroy',
+        'hideLabel',
     ]));
     function ShowAppsIcon() {}
     Object.assign(ShowAppsIcon.prototype, prototypeWith([
         '_init',
         '_createIcon',
+        'setDragApp',
     ]));
 
     function AppMenu() {}
@@ -143,7 +122,6 @@ export function makeCompatibleShellApi({dummy = false} = {}) {
         AppDisplay: {AppIcon, AppSearchProvider, FolderIcon},
         AppMenu: {AppMenu},
         Dash: {
-            Dash,
             DashIcon,
             DashItemContainer,
             ShowAppsIcon,
