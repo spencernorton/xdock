@@ -5,8 +5,13 @@ All notable changes to XDock are documented here.
 ## Unreleased
 
 - Replace GNOME Shell's `Dash.Dash` prototype delegation, `St.BoxLayout` strip, and `DragPlaceholderItem` actors in `dash.js` with a self-contained `DockStripLayout` (`Clutter.LayoutManager`) backed by pure ESM core modules (`stripSprings.js`, `stripLayout.js`, `stripStore.js`) featuring analytical critically-damped springs, a virtual drag-insertion gap with atomic drop handoff, and a pluggable `SlotProvider` registry.
+- Replace CPU-rasterized Cairo running-indicator and progress-bar canvases with pure-GPU Cogl SDF shaders (`appIconIndicators.js`, `indicatorLayout.js`) supporting symmetric fade-in/fade-out, zero focus-switch repaints for non-Metro styles, and deduplicated async dominant-color extraction.
+- Modernize tactile icon motion (`iconMotion.js`, `appIcons.js`, `iconDropAnimation.js`): critically-damped hover/press springs, ballistic gravity launch bounce with volume-preserving landing squash and smooth re-click impulse, orientation/DPI-aware drop arcs with race-free drop handoff, refined popup motion on dock icon/show-apps/window-preview menus, lazy number overlays, coalesced per-frame `updateIconGeometry()`, trimmed floating-clone ancestor listeners, deduplicated hover-label positioning, and a clean native GNOME 50/51 `DockShowAppsIcon` with zero `AppDisplay.AppIcon` prototype borrows.
+- Move dock slide-in / slide-out (`dockSlider.js`, `dockSlideSpring.js`) onto an analytical critically-damped spring engine with $C^1$ continuous mid-flight reversals, `global.stage` frame-clock binding, dynamic top-panel height tracking, and throttled input-region updates during slides.
+- Make `ThemeManager.updateCustomTheme()` single-pass (`<= 1` `set_style()` call), cache `.dummy-opaque`/`.dummy-transparent` CSS measurements per theme generation, replace 10 of 11 full-strip `resetAppIcons()` rebuilds with incremental updates, optimize `Intellihide` window filtering, and fix Clutter 18 scroll/click, barrier-timeout, drag-end hover-restore, `running-indicator-style`, `_rtl`, and `DockManager.destroyed` bugs.
+- Decompose `docking.js` (3,189 -> 1,844 LOC) into focused `dockTriggers.js` (event-driven post-trigger leave tracking with zero 250 ms polling and live `show-delay` updates), `overviewIntegration.js` (zero per-frame property-injection allocation during overview layout), and `dockExtras.js`.
 - Fix the drag-and-drop spacing and magnification glitch when dragging or cancelling an app from the Applications launcher onto a magnifying dock, with native Shell regression coverage.
-- Skip redundant `Main.layoutManager._queueUpdateRegions()` strut recomputation during transient dock magnification.
+- Skip redundant `Main.layoutManager._queueUpdateRegions()` strut recomputation during transient dock magnification and dock slides.
 
 ## 2.6.0 — 2026-11-28
 
