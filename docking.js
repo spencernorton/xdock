@@ -29,6 +29,7 @@ import {
 } from './dependencies/shell/misc.js';
 
 import {
+    AppIconIndicators,
     AppIcons,
     AppIconsDecorator,
     AppLauncher,
@@ -161,7 +162,6 @@ const XDock = GObject.registerClass({
         this._slider = null;
         this._motionController = null;
         this._box = null;
-        this._marginLater = 0;
         this._triggerTimeoutId = 0;
         this._optionalScrollWorkspaceSwitchDeadTimeId = 0;
         this._pressureBarrier = null;
@@ -170,7 +170,6 @@ const XDock = GObject.registerClass({
         this._dockDwellTracker = null;
         this._dockDwellSignalId = 0;
         this._dockDwellTimeoutId = 0;
-        this._rtl = Clutter.get_default_text_direction() === Clutter.TextDirection.RTL;
 
         // Load settings
         const {settings} = DockManager;
@@ -340,11 +339,13 @@ const XDock = GObject.registerClass({
 
         this._themeManager = new Theming.ThemeManager(this);
         this._signalsHandler.add(this._themeManager, 'updated',
-            () => this.dash.resetAppIcons());
+            () => this.dash.syncThemeStyles());
         this._blur = new DockBlur(this.dash, settings);
 
-        this._signalsHandler.add(DockManager.iconTheme, 'changed',
-            () => this.dash.resetAppIcons());
+        this._signalsHandler.add(DockManager.iconTheme, 'changed', () => {
+            AppIconIndicators.clearDominantColorCache();
+            this.dash.refreshAppIcons();
+        });
 
         // Since the actor is not a topLevel child and its parent is now not added to the Chrome,
         // the allocation change of the parent container (slide in and slideout) doesn't trigger
@@ -535,11 +536,6 @@ const XDock = GObject.registerClass({
                 this._slider = null;
                 slider?.destroy();
             }],
-            ['margin later', () => {
-                if (this._marginLater)
-                    Utils.laterRemove(this._marginLater);
-                delete this._marginLater;
-            }],
             ['trigger timeout', () => {
                 if (this._triggerTimeoutId)
                     GLib.source_remove(this._triggerTimeoutId);
@@ -612,20 +608,20 @@ const XDock = GObject.registerClass({
             settings,
             'changed::show-favorites',
             () => {
-                this.dash.resetAppIcons();
+                this.dash._queueRedisplay();
             },
         ], [
             settings,
             'changed::show-trash',
             () => {
-                this.dash.resetAppIcons();
+                this.dash._queueRedisplay();
             },
             Utils.SignalsHandlerFlags.CONNECT_AFTER,
         ], [
             settings,
             'changed::show-mounts',
             () => {
-                this.dash.resetAppIcons();
+                this.dash._queueRedisplay();
             },
             Utils.SignalsHandlerFlags.CONNECT_AFTER,
         ], [
@@ -636,13 +632,16 @@ const XDock = GObject.registerClass({
         ], [
             settings,
             'changed::dance-urgent-applications',
-            () => this.dash.resetAppIcons(),
+            () => {
+                for (const icon of this.dash.getAppIcons())
+                    icon.notify('urgent');
+            },
             Utils.SignalsHandlerFlags.CONNECT_AFTER,
         ], [
             settings,
             'changed::show-running',
             () => {
-                this.dash.resetAppIcons();
+                this.dash._queueRedisplay();
             },
         ], [
             settings,
@@ -671,9 +670,8 @@ const XDock = GObject.registerClass({
             'changed::dock-fixed',
             () => {
                 this._untrackDock();
+                // _trackDock() calls _resetPosition(), which updates visibility mode.
                 this._trackDock();
-
-                this._updateVisibilityMode();
                 this._updateAutoHideBarriers();
             },
         ], [
@@ -711,7 +709,7 @@ const XDock = GObject.registerClass({
             settings,
             'changed::show-dock-urgent-notify',
             () => {
-                this.dash.resetAppIcons();
+                this._updateDashVisibility();
             },
         ],
         [
@@ -725,7 +723,10 @@ const XDock = GObject.registerClass({
         ], [
             settings,
             'changed::always-center-icons',
-            () => this.dash.resetAppIcons(),
+            () => {
+                this.dash._queueRedisplay();
+                this.dash.invalidateMagnifyGeometry();
+            },
         ], [
             settings,
             'changed::require-pressure-to-show',
@@ -742,20 +743,14 @@ const XDock = GObject.registerClass({
 
     _disableUnredirect() {
         if (!this._unredirectDisabled) {
-            if (Meta.disable_unredirect_for_display !== undefined)
-                Meta.disable_unredirect_for_display(global.display);
-            else if (global.compositor.disable_unredirect !== undefined)
-                global.compositor.disable_unredirect();
+            global.compositor.disable_unredirect?.();
             this._unredirectDisabled = true;
         }
     }
 
     _restoreUnredirect() {
         if (this._unredirectDisabled) {
-            if (Meta.enable_unredirect_for_display !== undefined)
-                Meta.enable_unredirect_for_display(global.display);
-            else if (global.compositor.enable_unredirect !== undefined)
-                global.compositor.enable_unredirect();
+            global.compositor.enable_unredirect?.();
             this._unredirectDisabled = false;
         }
     }
@@ -1250,10 +1245,6 @@ const XDock = GObject.registerClass({
         }
     }
 
-    _isPrimaryMonitor() {
-        return this.monitorIndex === Main.layoutManager.primaryIndex;
-    }
-
     _resetPosition() {
         const [oldX, oldY] = this.get_position();
         const oldSize = this._isHorizontal ? this.width : this.height;
@@ -1363,7 +1354,7 @@ const XDock = GObject.registerClass({
     }
 
     _onDragEnd() {
-        if (this._oldIgnoreHover)
+        if (this._oldIgnoreHover !== null)
             this._ignoreHover = this._oldIgnoreHover;
         this._oldIgnoreHover = null;
         this._box.sync_hover();
@@ -1466,37 +1457,23 @@ const XDock = GObject.registerClass({
                         });
                 }
 
-                let ws;
-
-                ws = activeWs.get_neighbor(direction);
+                const ws = activeWs.get_neighbor(direction);
 
                 if (!Main.wm._workspaceSwitcherPopup) {
-                    // Support Workspace Grid extension showing their custom
-                    // Grid Workspace Switcher
-                    if (global.workspace_manager.workspace_grid !== undefined) {
-                        Main.wm._workspaceSwitcherPopup =
-                            global.workspace_manager.workspace_grid.getWorkspaceSwitcherPopup();
-                    } else {
-                        Main.wm._workspaceSwitcherPopup = new WorkspaceSwitcherPopup.WorkspaceSwitcherPopup();
-                        this._workspaceSwitcherPopup = Main.wm._workspaceSwitcherPopup;
+                    Main.wm._workspaceSwitcherPopup = new WorkspaceSwitcherPopup.WorkspaceSwitcherPopup();
+                    this._workspaceSwitcherPopup = Main.wm._workspaceSwitcherPopup;
 
-                        this._signalsHandler.add(Main.wm._workspaceSwitcherPopup, 'destroy', actor => {
-                            delete this._workspaceSwitcherPopup;
-                            if (Main.wm._workspaceSwitcherPopup === actor)
-                                delete Main.wm._workspaceSwitcherPopup;
-                        });
-                    }
+                    this._signalsHandler.add(Main.wm._workspaceSwitcherPopup, 'destroy', actor => {
+                        delete this._workspaceSwitcherPopup;
+                        if (Main.wm._workspaceSwitcherPopup === actor)
+                            delete Main.wm._workspaceSwitcherPopup;
+                    });
                 }
                 // Set the actor non reactive, so that it doesn't prevent the
-                // clicks events from reaching the dash actor. I can't see a reason
-                // why it should be reactive.
+                // clicks events from reaching the dash actor.
                 Main.wm._workspaceSwitcherPopup.reactive = false;
 
-                // If Workspace Grid is installed, let them handle the scroll behavior.
-                if (global.workspace_manager.workspace_grid !== undefined)
-                    ws = global.workspace_manager.workspace_grid.actionMoveWorkspace(direction);
-                else
-                    Main.wm.actionMoveWorkspace(ws);
+                Main.wm.actionMoveWorkspace(ws);
 
                 // Do not show workspaceSwitcher in overview
                 if (!Main.overview.visible)
@@ -1745,13 +1722,16 @@ const WorkspaceIsolation = class XDockWorkspaceIsolation {
         this._injectionsHandler = new Utils.InjectionsHandler();
 
         const updateAllDocks = () => {
-            DockManager.allDocks.forEach(dock =>
-                dock.dash.resetAppIcons());
+            DockManager.allDocks.forEach(dock => {
+                for (const icon of dock.dash.getAppIcons())
+                    icon._updateWindows();
+                dock.dash._queueRedisplay();
+            });
             if (settings.isolateWorkspaces ||
                 settings.isolateMonitors)
-                this._enable.bind(this)();
+                this._enable();
             else
-                this._disable.bind(this)();
+                this._disable();
         };
         this._signalsHandler.add(
             [settings, 'changed::isolate-workspaces', updateAllDocks],
@@ -2004,6 +1984,10 @@ export class DockManager {
 
     get extension() {
         return this._extension;
+    }
+
+    get destroyed() {
+        return this._destroyed;
     }
 
     get settings() {
@@ -2965,10 +2949,7 @@ export class DockManager {
                 ['stock Dash restoration', () => this._restoreDash(true)],
                 ['dock deletion', () => this._deleteDocks(true)],
                 ['recently clicked app state', () => AppIcons.resetRecentlyClickedApp()],
-                ['selector margin', () => {
-                    if (this._oldSelectorMargin !== undefined)
-                        this.searchController.margin_bottom = this._oldSelectorMargin;
-                }],
+                ['dominant color cache', () => AppIconIndicators.clearDominantColorCache()],
                 ['file manager client', () => this._fm1Client?.destroy()],
                 ['application spread', () => this._appSpread?.destroy()],
                 ['application launcher', () => this._appLauncher?.destroy()],

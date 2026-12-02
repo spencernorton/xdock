@@ -1956,6 +1956,31 @@ export const DockDash = GObject.registerClass({
         this._queueRedisplay();
     }
 
+    syncThemeStyles() {
+        const shrink = Docking.DockManager.settings.customThemeShrink;
+        const syncLabel = label => {
+            if (!label)
+                return;
+            if (shrink)
+                label.add_style_class_name('shrink');
+            else
+                label.remove_style_class_name('shrink');
+        };
+        for (const slot of this._store.slots)
+            syncLabel(slot.meta?.actor?.label);
+        syncLabel(this._showAppsIcon?.label);
+        this._refreshSlotRestSizes();
+        this._applyStripLayout();
+    }
+
+    refreshAppIcons() {
+        for (const icon of this.getAppIcons()) {
+            icon.icon?.update?.();
+            icon._indicator?.update?.();
+        }
+        this._showAppsIcon?.icon?.update?.();
+    }
+
     resetAppIcons() {
         const slots = [...this._store.slots];
         this._store.reconcileSlots([], {animate: false});
