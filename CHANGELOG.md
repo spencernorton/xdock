@@ -4,9 +4,9 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
-- Add Edit Icon to application menus on desktops with the native Icons Settings panel.
+## 2.8.0 — 2026-12-05
 
-## Unreleased
+- Add Edit Icon to application menus on desktops with the native Icons Settings panel.
 
 ## 2.7.0 — 2026-12-01
 
