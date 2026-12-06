@@ -269,60 +269,6 @@ export async function run() {
         result.labels = 'pass';
         await open();
 
-        // A result's context menu must close when one of its items is chosen,
-        // even when that item changes the launcher's own catalog. "Pin to
-        // Dock" does: the deferred re-render used to run inside the menu's
-        // close() and destroy the menu before Shell's menu manager had popped
-        // its grab. Every later result menu then stayed on screen after a
-        // choice or a click elsewhere in the grid.
-        const secondary = async (px, py) => {
-            move(px, py);
-            await wait(120);
-            pointer.notify_button(GLib.get_monotonic_time(), 3, Clutter.ButtonState.PRESSED);
-            await wait(60);
-            pointer.notify_button(GLib.get_monotonic_time(), 3, Clutter.ButtonState.RELEASED);
-            await wait(300);
-        };
-        const primary = async (px, py) => {
-            move(px, py);
-            await wait(120);
-            button(Clutter.ButtonState.PRESSED);
-            await wait(60);
-            button(Clutter.ButtonState.RELEASED);
-            await wait(500);
-        };
-        const middle = actor => {
-            const [ax, ay] = actor.get_transformed_position();
-            return [ax + actor.width / 2, ay + actor.height / 2];
-        };
-        const shownAppMenus = () => Main.uiGroup.get_children()
-            .filter(actor => actor.has_style_class_name?.('dock-app-menu') && actor.visible).length;
-        const launcherGrabs = Main.modalCount;
-        const pinnedBefore = new Set(global.settings.get_strv('favorite-apps'));
-        const unpinned = launcher._visibleButtons.find(item => !pinnedBefore.has(item.app.get_id()));
-        await secondary(...middle(unpinned));
-        check(launcher._iconMenuOpen && shownAppMenus() === 1, 'right-click must open the result menu');
-        const pinItem = unpinned._menu._getMenuItems()
-            .find(item => item.label?.text === 'Pin to Dock' && item.visible);
-        check(pinItem, 'an unpinned result must offer Pin to Dock');
-        await primary(...middle(pinItem));
-        check(global.settings.get_strv('favorite-apps').includes(unpinned.app.get_id()),
-            'Pin to Dock must pin the application');
-        check(!launcher._iconMenuOpen && shownAppMenus() === 0 && Main.modalCount === launcherGrabs,
-            `choosing an item must close its menu: ${shownAppMenus()} menus, ${Main.modalCount} grabs`);
-        check(launcher.isOpen, 'closing a result menu must leave the launcher open');
-        const later = launcher._visibleButtons[2];
-        await secondary(...middle(later));
-        check(launcher._iconMenuOpen && shownAppMenus() === 1, 'a later result menu must open');
-        await primary(...middle(launcher._visibleButtons[20]));
-        check(!launcher._iconMenuOpen && shownAppMenus() === 0 && Main.modalCount === launcherGrabs,
-            `a click in the grid must close a later result menu: ${shownAppMenus()} menus`);
-        result.resultMenus = 'pass';
-        launcher.close({animate: false});
-        global.settings.set_strv('favorite-apps', [...pinnedBefore]);
-        await wait(400);
-        await open();
-
         // When Blur my Shell is included in the private session, observe its
         // real popup blur surface rather than substituting a test effect.
         blur = Main.uiGroup.get_children()

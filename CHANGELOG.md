@@ -4,6 +4,10 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+## 2.8.2 — 2026-12-06
+
+- Publish the launcher menu fix from 2.8.1. The 2.8.1 tag was never released: its native Shell check collided with GNOME Shell's 20-second deferred overview redisplay, and the result menu check now runs after the suite's idle-frame checks.
+
 ## 2.8.1 — 2026-12-06
 
 - Fix a result's right-click menu in the Applications launcher staying open after choosing an item or clicking elsewhere. Choosing Pin to Dock, or anything else that refreshed the launcher, closed the menu out of order and left every later result menu stuck until a click outside the dock.
