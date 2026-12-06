@@ -673,12 +673,26 @@ export class AppGridLauncher {
             return;
         }
 
-        this._flushDeferredDrawers();
-        if (this._flushDeferredCatalog())
-            return;
+        // This runs inside the menu's own close(), before Shell's
+        // PopupMenuManager has released the menu's modal grab. A deferred
+        // re-render here destroys the result icons, and with them this menu:
+        // the manager then pops its grab out of order ("incorrect pop"), the
+        // menu stays on screen and the dock stops taking clicks. Activating
+        // "Pin to Dock" or launching from the menu is enough to defer one, so
+        // finish only once the close has fully unwound.
+        this._queueIdle('context menu close', () => {
+            // A new context menu opened in the meantime owns the deferred
+            // work now and will flush it when it closes.
+            if (this._destroyed || this._iconMenuOpen)
+                return;
 
-        if (this.isOpen && icon?.mapped)
-            icon.grab_key_focus();
+            this._flushDeferredDrawers();
+            if (this._flushDeferredCatalog())
+                return;
+
+            if (this.isOpen && icon?.mapped)
+                icon.grab_key_focus();
+        });
     }
 
     /**

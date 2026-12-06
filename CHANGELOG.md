@@ -4,6 +4,8 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+- Fix a result's right-click menu in the Applications launcher staying open after choosing an item or clicking elsewhere. Choosing Pin to Dock, or anything else that refreshed the launcher, closed the menu out of order and left every later result menu stuck until a click outside the dock.
+
 ## 2.8.0 — 2026-12-05
 
 - Add Edit Icon to application menus on desktops with the native Icons Settings panel.
