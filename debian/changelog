@@ -1,3 +1,9 @@
+gnome-shell-extension-xdock (2.8.0) resolute; urgency=medium
+
+  * Add an Edit Icon action for applications when the native panel is installed.
+
+ -- NorviTech <apt@globalentry.systems>  Sat, 05 Dec 2026 22:00:00 +0000
+
 gnome-shell-extension-xdock (2.7.0) resolute; urgency=medium
 
   * Replace the Dash-based dock strip with a new strip engine: spring-driven

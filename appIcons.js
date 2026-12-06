@@ -1684,6 +1684,16 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
                 });
             }
 
+            // Optional native Settings integration. File-manager locations do
+            // not have an application desktop ID to edit.
+            const desktopId = app.get_id();
+            if (desktopId?.endsWith('.desktop') && !desktopId.startsWith('-') &&
+                Shell.AppSystem.get_default().lookup_app('gnome-icons-panel.desktop') &&
+                GLib.find_program_in_path('icon-manager')) {
+                const editIcon = this._appendMenuItem(__('Edit Icon'));
+                editIcon.connect('activate', () => Util.spawn(['icon-manager', 'open', desktopId]));
+            }
+
             const canFavorite = global.settings.is_writable('favorite-apps') &&
                 this.sourceActor?.canManageFavorites === true &&
                 ParentalControlsManager.getDefault().shouldShowApp(app.appInfo);

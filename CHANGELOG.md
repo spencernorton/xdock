@@ -4,6 +4,10 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+## 2.8.0 — 2026-12-05
+
+- Add Edit Icon to application menus on desktops with the native Icons Settings panel.
+
 ## 2.7.0 — 2026-12-01
 
 - Replace GNOME Shell's `Dash.Dash` prototype delegation, `St.BoxLayout` strip, and `DragPlaceholderItem` actors in `dash.js` with a self-contained `DockStripLayout` (`Clutter.LayoutManager`) backed by pure ESM core modules (`stripSprings.js`, `stripLayout.js`, `stripStore.js`) featuring analytical critically-damped springs, a virtual drag-insertion gap with atomic drop handoff, and a pluggable `SlotProvider` registry.
