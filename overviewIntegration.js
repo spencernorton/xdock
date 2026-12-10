@@ -482,7 +482,7 @@ export class OverviewIntegration {
 
     destroy() {
         const errors = runCleanupTasks([
-            ['overview zoom', () => this._motion?.finish()],
+            ['overview zoom', () => this._motion?.destroy()],
             ['stock Dash restoration', () => this.restoreDash(true)],
             ['overview signals', () => this._signalsHandler?.destroy()],
             ['overview method injections', () => this._methodInjections?.destroy()],

@@ -8,12 +8,60 @@ import {lateFrameHolder} from './motion.js';
 // Frames over which to spread the first paint of the drop shadows.
 const REVEAL_FRAMES = 14;
 
-function holdThroughLateFrames(transition) {
+// GJS frees memory in one pause, 60 to 110 ms long on a desktop with many
+// extensions, from a low-priority timer of whole seconds. GLib fires all such
+// timers at the same point of a second. When that point falls within a zoom,
+// keep the main loop on more important work until the zoom is over.
+const PAUSE_POINT_MS = 1000;
+const PAUSE_GUARD_US = 600_000;
+const PAUSE_GUARD_REST_US = 250;
+const STILL_US = 40_000;
+
+class PauseGuard {
+    constructor() {
+        const id = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, 1, () => GLib.SOURCE_REMOVE);
+        this._point = GLib.MainContext.default().find_source_by_id(id).get_ready_time();
+        GLib.Source.remove(id);
+        this._id = 0;
+    }
+
+    // Call for each frame of a zoom.
+    moved() {
+        this._moved = GLib.get_monotonic_time();
+        if (this._id)
+            return;
+        const since = (this._moved - this._point) / 1000 % PAUSE_POINT_MS;
+        const wait = PAUSE_POINT_MS - (since + PAUSE_POINT_MS) % PAUSE_POINT_MS;
+        this._id = GLib.timeout_add(GLib.PRIORITY_LOW - 1, Math.max(0, Math.floor(wait) - 2), () => {
+            const stop = GLib.get_monotonic_time() + PAUSE_GUARD_US;
+            this._id = GLib.idle_add(GLib.PRIORITY_LOW - 1, () => {
+                const now = GLib.get_monotonic_time();
+                if (now < stop && now - this._moved < STILL_US) {
+                    // Holding the loop must not also hold a processor core.
+                    GLib.usleep(PAUSE_GUARD_REST_US);
+                    return GLib.SOURCE_CONTINUE;
+                }
+                this._id = 0;
+                return GLib.SOURCE_REMOVE;
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    destroy() {
+        if (this._id)
+            GLib.Source.remove(this._id);
+        this._id = 0;
+    }
+}
+
+function smoothTransition(transition, pauseGuard) {
     if (!transition)
         return;
     const rates = global.stage.peek_stage_views().map(view => view.get_refresh_rate());
     const hold = lateFrameHolder(1000 / Math.max(60, ...rates));
     transition.connect('new-frame', (_timeline, elapsed) => {
+        pauseGuard.moved();
         const held = hold(elapsed);
         if (held !== elapsed)
             transition.advance(held);
@@ -32,6 +80,7 @@ export class OverviewMotion {
     constructor() {
         this._hidden = [];
         this._laterId = 0;
+        this._pauseGuard = new PauseGuard();
     }
 
     /**
@@ -53,14 +102,14 @@ export class OverviewMotion {
             controls, 'animateToOverview',
             function (originalMethod, ...args) {
                 originalMethod.call(this, ...args);
-                holdThroughLateFrames(this._stateAdjustment.get_transition('value'));
+                smoothTransition(this._stateAdjustment.get_transition('value'), motion._pauseGuard);
             },
         ], [
             controls, 'animateFromOverview',
             function (originalMethod, ...args) {
                 motion.finish();
                 originalMethod.call(this, ...args);
-                holdThroughLateFrames(this._stateAdjustment.get_transition('value'));
+                smoothTransition(this._stateAdjustment.get_transition('value'), motion._pauseGuard);
             },
         ]);
         /* eslint-enable no-invalid-this */
@@ -123,5 +172,10 @@ export class OverviewMotion {
             this._laterId = 0;
         }
         this._hidden.splice(0).forEach(entry => this._reveal(entry));
+    }
+
+    destroy() {
+        this.finish();
+        this._pauseGuard.destroy();
     }
 }

@@ -4,7 +4,7 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
-- Smooth the zoom in and out of the overview. The first visible step was a fifth of the whole zoom, because the zoom's clock ran while GNOME built the overview; a late frame now pauses the zoom instead of skipping ahead. Workspace and icon shadows render over the first few frames rather than all in the first one.
+- Smooth the zoom in and out of the overview. The first visible step was a fifth of the whole zoom, because the zoom's clock ran while GNOME built the overview; a late frame now pauses the zoom instead of skipping ahead. Workspace and icon shadows render over the first few frames rather than all in the first one. GNOME's memory clean-up, which can freeze the desktop for a tenth of a second, waits for the zoom to end.
 
 ## 2.8.2 — 2026-12-06
 
