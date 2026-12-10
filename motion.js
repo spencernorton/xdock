@@ -485,3 +485,38 @@ export class DockMotionController {
         this._onStateChanged(state);
     }
 }
+
+// The overview is built before its zoom paints once, so the first frames of
+// the zoom are the ones most likely to be late.
+const OPENING_FRAMES = 4;
+const STALL_MS = 20;
+const MAX_HELD_MS = 120;
+
+/**
+ * Keep an animation even when a frame is late. Its clock runs on while the
+ * Shell is busy, so the next frame would jump. Answer a late frame with one
+ * ordinary step instead, and finish that much later. The total is bounded, so
+ * a machine that cannot keep up still finishes on time.
+ *
+ * @param {number} frameMs refresh interval
+ * @returns {function(number): number} maps elapsed time to the time to show
+ */
+export function lateFrameHolder(frameMs) {
+    const step = Math.ceil(frameMs);
+    const openingLimit = Math.ceil(frameMs * 1.25);
+    const limit = Math.max(STALL_MS, frameMs * 2.5);
+    let frames = 0;
+    let last = 0;
+    let budget = MAX_HELD_MS;
+
+    return elapsed => {
+        const late = elapsed - last > (frames++ < OPENING_FRAMES ? openingLimit : limit);
+        const held = elapsed - last - step;
+        if (late && held <= budget) {
+            budget -= held;
+            elapsed = last + step;
+        }
+        last = elapsed;
+        return elapsed;
+    };
+}

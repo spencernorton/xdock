@@ -25,6 +25,7 @@ import {run as launcherScrolling} from '../launcher-scrolling.js';
 import {run as launcherResize} from '../launcher-resize.js';
 import {run as notificationBadges} from '../notification-badges.js';
 import {run as launcherResultMenus} from '../launcher-result-menus.js';
+import {run as overviewZoom} from '../overview-zoom.js';
 
 const XDOCK = 'xdock@spencercnorton.github.io';
 
@@ -228,6 +229,7 @@ export default class IdleFramesProbe extends Extension {
         // After the last idle-frame check: it changes favorites, which arms
         // Shell's 20 s deferred redisplay of the hidden overview.
         report('launcher result menus', JSON.stringify(await launcherResultMenus()));
+        report('overview zoom', JSON.stringify(await overviewZoom()));
         await checkExtensionReload(xdock, wait);
         report('overlapping extension reloads', 'one dock');
         report('result', failed ? 'fail' : 'pass');
