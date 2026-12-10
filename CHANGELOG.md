@@ -4,6 +4,8 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+- Smooth the zoom in and out of the overview. The first visible step was a fifth of the whole zoom, because the zoom's clock ran while GNOME built the overview; a late frame now pauses the zoom instead of skipping ahead. Workspace and icon shadows render over the first few frames rather than all in the first one.
+
 ## 2.8.2 — 2026-12-06
 
 - Publish the launcher menu fix from 2.8.1. The 2.8.1 tag was never released: its native Shell check collided with GNOME Shell's 20-second deferred overview redisplay, and the result menu check now runs after the suite's idle-frame checks.

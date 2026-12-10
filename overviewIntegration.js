@@ -17,6 +17,7 @@ import {
 import {Extension} from './dependencies/shell/extensions/extension.js';
 import {Docking, Utils} from './imports.js';
 import {runCleanupTasks} from './lifecycle.js';
+import {OverviewMotion} from './overviewMotion.js';
 
 const {gettext: __} = Extension;
 
@@ -65,6 +66,8 @@ export class OverviewIntegration {
         this._methodInjections = new Utils.InjectionsHandler();
         this._vfuncInjections = new Utils.VFuncInjectionsHandler();
         this._propertyInjections = new Utils.PropertyInjectionsHandler();
+        this._motion = new OverviewMotion();
+        this._motion.inject(this._methodInjections);
     }
 
     get _overviewControls() {
@@ -479,6 +482,7 @@ export class OverviewIntegration {
 
     destroy() {
         const errors = runCleanupTasks([
+            ['overview zoom', () => this._motion?.finish()],
             ['stock Dash restoration', () => this.restoreDash(true)],
             ['overview signals', () => this._signalsHandler?.destroy()],
             ['overview method injections', () => this._methodInjections?.destroy()],
@@ -486,6 +490,7 @@ export class OverviewIntegration {
             ['overview property injections', () => this._propertyInjections?.destroy()],
         ], (error, operation) => logError(error, `Destroying overview integration ${operation}`));
 
+        this._motion = null;
         this._oldDash = null;
         this._signalsHandler = null;
         this._methodInjections = null;
