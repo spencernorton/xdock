@@ -4,6 +4,8 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+## 2.9.0 — 2026-12-12
+
 - Share pending handler lookups when opening Trash or mounted locations. Keep paths, volume labels and provider messages out of location lookup diagnostics.
 - Stop tracking Overview frames when the dock is disabled and preserve existing workspace styles and icon opacity during zooms.
 - Keep launcher buttons when pinning or unpinning apps. Editing a search now starts at the first visible result. Resizing the launcher lets pointer crossings reach their destinations.

@@ -1,3 +1,12 @@
+gnome-shell-extension-xdock (2.9.0) resolute; urgency=medium
+
+  * Reuse launcher buttons when favorites change, keep keyboard selection
+    visible and update drawers when their names or contents change.
+  * Smooth the Overview zoom and release animation callbacks on disable.
+  * Share pending Trash and volume lookups and omit paths from diagnostics.
+
+ -- NorviTech <apt@globalentry.systems>  Sat, 12 Dec 2026 18:21:00 -0700
+
 gnome-shell-extension-xdock (2.8.2) resolute; urgency=medium
 
   * Publish the 2.8.1 fix for a right-click menu in the Applications launcher
