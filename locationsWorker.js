@@ -59,8 +59,7 @@ async function mainAsync(argv) {
                         cancellable.cancel();
                         reject(new GLib.Error(Gio.IOErrorEnum,
                             Gio.IOErrorEnum.TIMED_OUT,
-                            `Searching for ${location.get_uri()} ` +
-                            'handler took too long'));
+                            'Location handler lookup timed out'));
                         return GLib.SOURCE_REMOVE;
                     });
             }),
@@ -68,8 +67,7 @@ async function mainAsync(argv) {
 
         print(handler.get_id());
     } catch (e) {
-        printerr(e.message);
-        logError(e);
+        // The caller needs only the status. Provider errors may include the URI.
         return e.code ? e.code : GLib.MAXUINT8;
     } finally {
         if (launchMaxWaitId)
@@ -80,9 +78,11 @@ async function mainAsync(argv) {
 }
 
 function main(args) {
-    let ret;
+    let ret = GLib.MAXUINT8;
     const loop = new GLib.MainLoop(null, false);
-    mainAsync(args).then(r => (ret = r)).catch(logError).finally(() => loop.quit());
+    mainAsync(args).then(r => (ret = r)).catch(() => {
+        printerr('Location handler lookup failed');
+    }).finally(() => loop.quit());
     loop.run();
 
     return ret;

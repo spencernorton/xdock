@@ -32,6 +32,13 @@ const TRASH_URI = 'trash://';
 const UPDATE_TRASH_DELAY = 1000;
 const LAUNCH_HANDLER_MAX_WAIT = 200;
 
+// Provider messages, location IDs and volume labels can contain private paths.
+// Log only fixed operation names and numeric codes. Never attach the raw error.
+function logLocationError(operation, error) {
+    const code = Number.isInteger(error?.code) ? ` (code ${error.code})` : '';
+    console.warn(`XDock: ${operation} failed${code}`);
+}
+
 const NautilusFileOperations2Interface = '<node>\
     <interface name="org.gnome.Nautilus.FileOperations2">\
         <method name="EmptyTrash">\
@@ -314,7 +321,7 @@ export const LocationAppInfo = GObject.registerClass({
                 this.icon = icon;
         } catch (e) {
             if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
-                logError(e, 'Impossible to update icon for %s'.format(this.get_id()));
+                logLocationError('Location icon update', e);
         } finally {
             cancellable.cancel();
             if (this._updateIconCancellable === cancellable)
@@ -339,11 +346,12 @@ export const LocationAppInfo = GObject.registerClass({
     }
 
     prewarmHandlerApp() {
-        // Populate the handler-app cache off the main thread so the synchronous
-        // getHandlerApp() (called from vfunc_launch / vfunc_get_commandline /
-        // can_open_new_window, none of which can await) hits the cache instead
-        // of blocking the compositor on the bounded gjs worker subprocess. The
-        // sync path stays as the fallback if a caller beats this pre-warm.
+        // Best effort. An explicit launch joining this same lookup must still
+        // receive the original failure, including timeout and NOT_MOUNTED.
+        return this._requestHandlerApp().catch(() => null);
+    }
+
+    _requestHandlerApp() {
         const {location} = this;
         if (this._handlerApp)
             return Promise.resolve(this._handlerApp);
@@ -360,12 +368,13 @@ export const LocationAppInfo = GObject.registerClass({
         this._handlerAppRequest = request;
         request.promise = Promise.race([
             this._getHandlerAppAsync(location, cancellable),
-            new Promise(resolve => {
+            new Promise((_resolve, reject) => {
                 request.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
                     LAUNCH_HANDLER_MAX_WAIT, () => {
                         request.timeoutId = 0;
+                        reject(new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT,
+                            'Location handler lookup timed out'));
                         cancellable.cancel();
-                        resolve(null);
                         return GLib.SOURCE_REMOVE;
                     });
             }),
@@ -373,16 +382,12 @@ export const LocationAppInfo = GObject.registerClass({
             // Only cache a result for the location that was queried, and only
             // cache a real default handler — the NOT_MOUNTED file-manager
             // fallback would go stale once the volume mounts.
-            if (this._handlerAppRequest !== request ||
+            if (this._handlerAppRequest !== request || cancellable.is_cancelled() ||
                 !this.location?.equal(location))
                 return null;
             if (app && !this._handlerApp)
                 this._handlerApp = app;
             return app;
-        }).catch(() => {
-            // Best-effort: on NOT_MOUNTED / cancel / any error, leave the cache
-            // empty so the sync getHandlerApp() path (with its fallback) runs.
-            return null;
         }).finally(() => {
             if (request.timeoutId)
                 GLib.source_remove(request.timeoutId);
@@ -394,6 +399,28 @@ export const LocationAppInfo = GObject.registerClass({
         return request.promise;
     }
 
+    async launchWhenReady(context) {
+        const {location, mount} = this;
+        let handler;
+        try {
+            handler = await this._requestHandlerApp();
+        } catch (error) {
+            if (!error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_MOUNTED))
+                throw error;
+            // Never cache this fallback. Mounting can change the handler.
+            handler = getFileManagerApp()?.appInfo;
+        }
+        if (!this.location?.equal(location) || this.mount !== mount ||
+            this.cancellable?.is_cancelled())
+            return false;
+        if (!handler) {
+            throw new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND,
+                'Location handler not found');
+        }
+        return handler.launch_uris([location.get_uri()], context);
+    }
+
+    // Only synchronous AppInfo callers need the worker on a cache miss.
     _getHandlerAppFromWorker(cancellable) {
         const locationsWorker = GLib.build_filenamev([
             Docking.DockManager.extension.path,
@@ -403,20 +430,17 @@ export const LocationAppInfo = GObject.registerClass({
             locationsWorker, 'handler', this.location.get_uri(),
             '--timeout', `${LAUNCH_HANDLER_MAX_WAIT}`];
         const subProcess = Gio.Subprocess.new(locationsWorkerArgs,
-            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
 
         try {
-            const [, stdOut, stdErr] = subProcess.communicate(null, cancellable);
+            const [, stdOut] = subProcess.communicate(null, cancellable);
             subProcess.wait(cancellable);
             const errorCode = subProcess.get_exit_status();
             const textDecoder = new TextDecoder();
 
             if (errorCode) {
-                const errorLines = textDecoder.decode(stdErr.toArray()).split('\n');
-                const error = new GLib.Error(Gio.IOErrorEnum,
-                    errorCode === GLib.MAXUINT8 ? 0 : errorCode, errorLines[0]);
-                error.stack = `${errorLines.slice(3).join('\n')}${error.stack}`;
-                throw error;
+                throw new GLib.Error(Gio.IOErrorEnum,
+                    errorCode === GLib.MAXUINT8 ? 0 : errorCode, 'Location handler lookup failed');
             }
 
             const desktopId = textDecoder.decode(stdOut.toArray()).trim();
@@ -444,16 +468,14 @@ export const LocationAppInfo = GObject.registerClass({
 
             if (!this._handlerApp) {
                 throw new GLib.Error(Gio.IOErrorEnum,
-                    Gio.IOErrorEnum.NOT_FOUND, `Handler for ${this.location} not found`);
+                    Gio.IOErrorEnum.NOT_FOUND, 'Location handler not found');
             }
         } catch (e) {
             if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_MOUNTED))
                 return getFileManagerApp()?.appInfo;
 
-            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                logError(e, 'Impossible to find an URI handler for %s'.format(
-                    this.get_id()));
-            }
+            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                logLocationError('Location handler lookup', e);
 
             throw e;
         }
@@ -643,20 +665,12 @@ class MountableVolumeAppInfo extends LocationAppInfo {
 
         try {
             await this.launchAction(RemovableAction.MOUNT);
-            if (!this.mount) {
-                throw new Error('No mounted location to open for %s'.format(
-                    this.get_id()));
-            }
-
-            await this.prewarmHandlerApp();
-            if (!this.mount || !this.location) {
-                throw new Error('Mounted location disappeared for %s'.format(
-                    this.get_id()));
-            }
-
-            return super.vfunc_launch(files, context);
+            if (!this.mount || !this.location)
+                return false;
+            return await this.launchWhenReady(context);
         } catch (e) {
-            logError(e, 'Mount and launch %s'.format(this.get_id()));
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                logLocationError('Mount and launch', e);
             return false;
         }
     }
@@ -729,8 +743,7 @@ class MountableVolumeAppInfo extends LocationAppInfo {
                 return true;
 
             default:
-                logError(new Error(), 'No action %s on removable %s'.format(action,
-                    removable.get_name()));
+                logLocationError('Unknown removable action');
                 return false;
             }
         } catch (e) {
@@ -750,10 +763,8 @@ class MountableVolumeAppInfo extends LocationAppInfo {
                 return this.launchAction(action);
             }
 
-            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                logError(e, 'Impossible to %s removable %s'.format(action,
-                    removable.get_name()));
-            }
+            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                logLocationError(`Removable ${action}`, e);
 
             return false;
         } finally {
@@ -1157,7 +1168,7 @@ function wrapWindowsBackedApp(shellApp) {
                 this._setState(Shell.AppState.STARTING);
                 this.launch(timestamp, workspace, Shell.AppLaunchGpu.APP_PREF);
             } catch (e) {
-                logError(e);
+                logLocationError('App launch', e);
                 this._setState(Shell.AppState.STOPPED);
                 global.notify_error(_('Failed to launch “%s”'.format(
                     this.get_name())), e.message);
@@ -1189,6 +1200,35 @@ function wrapWindowsBackedApp(shellApp) {
     return shellApp;
 }
 
+// Accept a cold launch immediately, as for a pending mount. Keep the
+// synchronous Gio.AppInfo contract for cached handlers and mounting volumes.
+function launchLocation(app, context) {
+    const info = app.appInfo;
+    if (info._handlerApp || !info.location ||
+        (info instanceof MountableVolumeAppInfo && !info.mount))
+        return info.launch([], context);
+
+    const {location, mount} = info;
+    const failed = error => {
+        if (!app._dtdData)
+            return;
+        if (app.state === Shell.AppState.STARTING)
+            app._setState(Shell.AppState.STOPPED);
+        if (!error || !info.location?.equal(location) || info.mount !== mount ||
+            info.cancellable?.is_cancelled() ||
+            error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+            return;
+
+        logLocationError('Location launch', error);
+        global.notify_error(_('Failed to launch “%s”'.format(app.get_name())), error.message);
+    };
+    info.launchWhenReady(context).then(launched => {
+        if (!launched)
+            failed();
+    }, failed);
+    return true;
+}
+
 /**
  * We can't inherit from Shell.App as it's a final type, so let's patch it
  *
@@ -1214,8 +1254,7 @@ function makeLocationApp(params) {
             defaultToString.call(shellApp)));
 
     shellApp._mi('launch', (_om, timestamp, workspace, _gpuPref) =>
-        shellApp.appInfo.launch([],
-            global.create_app_launch_context(timestamp, workspace)));
+        launchLocation(shellApp, global.create_app_launch_context(timestamp, workspace)));
 
     shellApp._mi('launch_action', (_om, actionName, ...args) =>
         shellApp.appInfo.launchAction(actionName, ...args));
@@ -1257,7 +1296,7 @@ function makeLocationApp(params) {
         /* eslint-disable no-invalid-this */
         const context = global.create_app_launch_context(0, workspace);
         if (!this.get_n_windows()) {
-            this.appInfo.launch([], context);
+            launchLocation(this, context);
             return;
         }
         const appId = this.appInfo.get_id();
