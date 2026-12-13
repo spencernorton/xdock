@@ -366,11 +366,15 @@ export class AppGridLauncher {
         this._closeRequestedWhileIconMenuOpen = null;
         this._draggingIcon = null;
         this._drawerDrop = new IconDropAnimation();
+        this._drawerRefresh = new DeferredTask(
+            callback => GLib.idle_add_once(GLib.PRIORITY_DEFAULT_IDLE, callback),
+            id => GLib.source_remove(id));
         this._deferredCatalogRender = false;
         this._styledSelectionIndex = -1;
 
         this._catalog = [];
         this._catalogDirty = true;
+        this._favoritesDirty = false;
         this._buttonsById = new Map();
         this._visibleButtons = [];
         this._buttonUseSerial = 0;
@@ -392,9 +396,11 @@ export class AppGridLauncher {
         this._suppressEntryChange = false;
         this._restoreFocusOnClose = false;
         this._idleSources = new Set();
-        this._layoutTask = new DeferredTask(
+        const beforeRedraw = () => new DeferredTask(
             callback => Utils.laterAdd(Meta.LaterType.BEFORE_REDRAW, callback),
             id => Utils.laterRemove(id));
+        this._layoutTask = beforeRedraw();
+        this._selectionTask = beforeRedraw();
         this._cacheReleaseTask = new DeferredTask(
             callback => GLib.timeout_add(GLib.PRIORITY_LOW, CLOSED_CACHE_DELAY, () => {
                 callback();
@@ -427,7 +433,10 @@ export class AppGridLauncher {
             const interfaceSettings = new Gio.Settings({
                 schema_id: 'org.gnome.desktop.interface',
             });
-            const drawers = new AppDrawers.DrawerStore();
+            const drawers = new AppDrawers.DrawerStore((id, key) => {
+                if (id === this._activeDrawerId || !['apps', 'excluded-apps'].includes(key))
+                    this._queueDrawerRefresh();
+            });
             signalsHandler = new Utils.GlobalSignalsHandler();
             menuSignalsHandler = new Utils.GlobalSignalsHandler();
 
@@ -449,7 +458,10 @@ export class AppGridLauncher {
             ], [
                 this._appFavorites,
                 'changed',
-                () => this._invalidateCatalog(),
+                () => {
+                    this._favoritesDirty = true;
+                    this._requestCatalogRender();
+                },
             ], [
                 this._parentalControls,
                 'app-filter-changed',
@@ -457,7 +469,10 @@ export class AppGridLauncher {
             ], [
                 this._drawers.settings,
                 'changed::folder-children',
-                () => this._invalidateDrawers(),
+                () => {
+                    this._drawers.pruneRemoved();
+                    this._queueDrawerRefresh();
+                },
             ], [
                 this._interfaceSettings,
                 'changed::text-scaling-factor',
@@ -543,9 +558,7 @@ export class AppGridLauncher {
             this._activeDrawerId = null;
             this._renderDrawers();
             this._setEntryText('');
-            this._renderResults('');
-            if (this._scrollView.vadjustment)
-                this._scrollView.vadjustment.value = 0;
+            this._renderResults('', {resetSelection: true});
             PopupMenuUtils.open(this._menu);
             this._entry.grab_key_focus();
             return true;
@@ -1126,13 +1139,8 @@ export class AppGridLauncher {
     }
 
     _removeAppFromDrawer(id, appId) {
-        if (!this._drawers.removeApp(id, appId))
-            return;
-
-        // Only folder-children is watched, so a membership change does not
-        // re-render by itself. The removed result must leave the grid now, or
-        // it sits there until the drawer is reselected.
-        this._renderResults(this._entry?.get_text() ?? '');
+        // The folder signal updates the grid after the menu releases its grab.
+        this._drawers.removeApp(id, appId);
     }
 
     /**
@@ -1168,7 +1176,7 @@ export class AppGridLauncher {
         this._activeDrawerId = id;
         this._updateDrawerSelection();
         this._setEntryText('');
-        this._renderResults('');
+        this._renderResults('', {resetSelection: true});
     }
 
     _updateDrawerSelection() {
@@ -1689,6 +1697,7 @@ export class AppGridLauncher {
         this._destroyed = true;
         this._tryCleanup('drawer deletion dialog', () => this._deleteDialog?.close());
         this._tryCleanup('layout callback', () => this._layoutTask?.deactivate());
+        this._tryCleanup('selection callback', () => this._selectionTask?.deactivate());
         this._tryCleanup('launcher prewarm', () => this._prewarmTask?.deactivate());
         this._tryCleanup('idle sources', () => this._cancelIdleSources());
         this._tryCleanup('drag monitor', () => this._removeDragMonitor());
@@ -1700,6 +1709,7 @@ export class AppGridLauncher {
         this._menuSignalsHandler = null;
         this._tryCleanup('menu signal handler', () => menuSignalsHandler?.destroy());
         this._catalog = [];
+        this._tryCleanup('drawer refresh', () => this._drawerRefresh.deactivate());
         this._tryCleanup('drawer store', () => this._drawers?.destroy());
         this._drawers = null;
         this._appSystem = null;
@@ -1742,7 +1752,7 @@ export class AppGridLauncher {
             });
             entry.clutter_text.connect('text-changed', () => {
                 if (!this._suppressEntryChange)
-                    this._renderResults(entry.get_text());
+                    this._renderResults(entry.get_text(), {resetSelection: true});
             });
             entry.clutter_text.connect('key-press-event',
                 (actor, event) => this._onEntryKeyPress(event));
@@ -2068,6 +2078,8 @@ export class AppGridLauncher {
         this._resizeRequest = null;
         this._hoverLabelIcon = null;
         this._tryCleanup('pending layout callback', () => this._layoutTask?.cancel());
+        this._tryCleanup('pending drawer refresh', () => this._drawerRefresh?.cancel());
+        this._deferredDrawerRender = false;
         this._tryCleanup('pending cache release', () => this._cacheReleaseTask?.cancel());
         const menu = this._menu;
         const menuManager = this._menuManager;
@@ -2298,10 +2310,13 @@ export class AppGridLauncher {
                 if (event.get_key_symbol() === Clutter.KEY_Escape)
                     this._cancelResize();
                 return Clutter.EVENT_STOP;
+            case Clutter.EventType.ENTER:
+            case Clutter.EventType.LEAVE:
             case Clutter.EventType.KEY_RELEASE:
+                // Clutter requires pointer crossings to propagate.
                 return Clutter.EVENT_PROPAGATE;
             default:
-                // A press, scroll, touch or crossing mid-drag would otherwise
+                // A press, scroll or touch mid-drag would otherwise
                 // act on whatever happens to be under the pointer.
                 return Clutter.EVENT_STOP;
             }
@@ -2515,6 +2530,7 @@ export class AppGridLauncher {
     }
 
     _stopSmoothScroll() {
+        this._selectionTask?.cancel();
         this._scrollView?.vadjustment?.remove_transition('value');
         this._scrollTarget = null;
     }
@@ -2524,6 +2540,7 @@ export class AppGridLauncher {
         if (!adjustment || event.get_flags() & Clutter.EventFlags.FLAG_POINTER_EMULATED)
             return Clutter.EVENT_PROPAGATE;
 
+        this._selectionTask?.cancel();
         const direction = event.get_scroll_direction();
         let delta;
         if (direction === Clutter.ScrollDirection.UP) {
@@ -2805,8 +2822,7 @@ export class AppGridLauncher {
             return;
         }
 
-        // The settings notification normally updates the sidebar synchronously.
-        // Announce here as well for a backend that delivers it on the next turn.
+        // Announce immediately even if the settings backend delivers later.
         this._updateStatusText(message);
     }
 
@@ -2884,13 +2900,15 @@ export class AppGridLauncher {
 
     _invalidateCatalog() {
         this._catalogDirty = true;
+        this._requestCatalogRender();
+    }
+
+    _requestCatalogRender() {
         if (!this.isOpen)
             return;
 
-        // "Pin to Dock" fires AppFavorites::changed synchronously from the open
-        // context menu. Re-rendering here would run _clearButtonPool() and
-        // destroy the very icon the menu is anchored to (and, mid-drag, the
-        // drag source). Defer until the menu closes or the drag ends.
+        // A favorite change can move a menu anchor and a metadata refresh
+        // can destroy it. Both must wait for the grab or drag to end.
         if (this._iconMenuOpen || this._draggingIcon) {
             this._deferredCatalogRender = true;
             return;
@@ -2900,10 +2918,31 @@ export class AppGridLauncher {
     }
 
     _refreshCatalog() {
-        if (!this._catalogDirty)
+        if (!this._catalogDirty && !this._favoritesDirty)
             return;
 
         const favorites = this._appFavorites.getFavoriteMap();
+        if (this._catalogDirty) {
+            // A desktop file or policy change can replace or hide an app
+            // without changing its ID. This takes precedence over a pending
+            // favorites change, even while a menu or drag deferred both.
+            const catalog = this._readCatalog();
+            this._clearButtonPool();
+            this._catalog = catalog;
+        }
+
+        for (const entry of this._catalog)
+            entry.favorite = entry.id in favorites;
+        this._catalog.sort((a, b) => {
+            if (a.favorite !== b.favorite)
+                return a.favorite ? -1 : 1;
+            return a.name.localeCompare(b.name);
+        });
+        this._catalogDirty = false;
+        this._favoritesDirty = false;
+    }
+
+    _readCatalog() {
         const catalog = [];
 
         for (const appInfo of this._appSystem.get_installed()) {
@@ -2922,7 +2961,6 @@ export class AppGridLauncher {
                     id,
                     app,
                     name,
-                    favorite: id in favorites,
                     searchText: normalizeSearchText([
                         name,
                         appInfo.get_display_name?.(),
@@ -2937,27 +2975,19 @@ export class AppGridLauncher {
             }
         }
 
-        catalog.sort((a, b) => {
-            if (a.favorite !== b.favorite)
-                return a.favorite ? -1 : 1;
-            return a.name.localeCompare(b.name);
-        });
-
-        // installed-changed may retain the desktop ID while replacing its
-        // name, icon, or backing Shell.App. Recreate cached actors on every
-        // source refresh so same-ID desktop metadata cannot remain visible.
-        this._clearButtonPool();
-        this._catalog = catalog;
-        this._catalogDirty = false;
+        return catalog;
     }
 
-    _renderResults(query) {
+    _renderResults(query, {resetSelection = false} = {}) {
         if (!this._grid)
             return;
 
         this._stopSmoothScroll();
-        const previousButton = this._visibleButtons[this._selectedIndex];
-        const previousId = previousButton?._app?.get_id();
+        const previousIndex = this._selectedIndex;
+        const previousButton = this._visibleButtons[previousIndex];
+        // A new search starts at the top, even when it matches the same IDs.
+        // Background changes preserve the user's current app instead.
+        const previousId = resetSelection ? null : previousButton?._app?.get_id();
         const restoreResultFocus = previousButton?.has_key_focus() ?? false;
         const rtl = this._grid.get_text_direction() === Clutter.TextDirection.RTL;
         this._layoutDirty ||= this._rtl !== rtl;
@@ -3022,11 +3052,21 @@ export class AppGridLauncher {
         else
             this._selectedIndex = this._visibleButtons.length ? 0 : -1;
         this._updateSelection();
+        if (preservedIndex < 0 && this._scrollView.vadjustment)
+            this._scrollView.vadjustment.value = 0;
         if (restoreResultFocus) {
             if (preservedIndex >= 0)
                 this._visibleButtons[this._selectedIndex].grab_key_focus();
             else
                 this._entry.grab_key_focus();
+        }
+        if (preservedIndex >= 0 && preservedIndex !== previousIndex) {
+            // Reattached buttons still have their old allocation until layout.
+            const selected = this._visibleButtons[preservedIndex];
+            this._selectionTask.schedule(() => {
+                if (this.isOpen && selected === this._visibleButtons[this._selectedIndex])
+                    this._ensureSelectionVisible();
+            });
         }
         this._updateStatus(total);
     }
@@ -3087,6 +3127,13 @@ export class AppGridLauncher {
         return this._catalog.filter(entry => members.has(entry.id));
     }
 
+    _queueDrawerRefresh() {
+        // A single edit can update several keys and the parent list.
+        // Wait until the batch is complete before moving any menu anchors.
+        if (!this._destroyed && this.isOpen)
+            this._drawerRefresh.schedule(() => this._invalidateDrawers());
+    }
+
     /**
      * Refresh the sidebar after a folder-list change. An external update may
      * remove the row or result holding a drag or menu, so defer during either.
@@ -3104,8 +3151,11 @@ export class AppGridLauncher {
             return;
         }
 
+        const request = this._drawerFocusRequest;
         this._renderDrawers();
         this._renderResults(this._entry?.get_text() ?? '');
+        if (request && this._drawerRows.has(request.id))
+            this._updateStatusText(request.message);
     }
 
     _flushDeferredDrawers() {
@@ -3113,10 +3163,8 @@ export class AppGridLauncher {
             return false;
 
         this._deferredDrawerRender = false;
-        if (this.isOpen && this._sidebar) {
-            this._renderDrawers();
-            this._renderResults(this._entry?.get_text() ?? '');
-        }
+        this._drawerRefresh.cancel();
+        this._invalidateDrawers();
         return true;
     }
 

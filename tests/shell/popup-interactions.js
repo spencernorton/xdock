@@ -94,7 +94,25 @@ async function checkDrawerRows(launcher, open) {
             launcher._drawerRows.get(secondId) === second, 'reopening must reuse drawer rows');
         first.grab_key_focus();
         const renamed = 'Actor Reuse Test Renamed';
-        drawers._folderSettings(firstId).set_string('name', renamed);
+        const folder = new Gio.Settings({
+            schema_id: 'org.gnome.desktop.app-folders.folder',
+            path: `/org/gnome/desktop/app-folders/folders/${firstId}/`,
+        });
+        folder.set_string('name', renamed);
+        await wait(150);
+        check(first.label === renamed && first.accessible_name === renamed && first.has_key_focus(),
+            'editing a name outside the launcher must update the open row in place');
+        launcher._selectDrawer(firstId);
+        folder.set_strv('apps', ['xdock-popup-test-02.desktop', 'xdock-popup-test-03.desktop']);
+        await wait(150);
+        check(launcher._visibleButtons.length === 2, 'the active drawer must reflect membership changes');
+        folder.set_strv('excluded-apps', ['xdock-popup-test-02.desktop']);
+        await wait(150);
+        check(launcher._visibleButtons.length === 1 &&
+            launcher._visibleButtons[0].app.get_id() === 'xdock-popup-test-03.desktop',
+        'the active drawer must honor external exclusions');
+        launcher._selectDrawer(null);
+        first.grab_key_focus();
         check(drawers.reorder(secondId, firstId), 'the private fixture must reorder');
         await wait(150);
         check(second.get_next_sibling() === first &&
@@ -112,6 +130,7 @@ async function checkDrawerRows(launcher, open) {
         const detached = !drawerMenu.sourceActor && !drawerMenu.focusActor && !drawerMenu.actor.visible;
         check(destroyed && detached && launcher.isOpen,
             'removing the anchor must detach its context menu without closing the launcher');
+        check(!drawers._folderSettingsCache.has(firstId), 'a removed drawer must release its settings');
         check(launcher._drawerRows.get(secondId) === second, 'removing one row must preserve its sibling');
         launcher._openDrawerMenu(second);
         check(launcher._drawerMenuOpen && launcher._drawerMenu === drawerMenu &&

@@ -173,6 +173,31 @@ export async function run() {
         check(!view.vscrollbar_visible, 'the scrollbar must hide when the filtered results fit');
         check(!adjustment.get_transition('value') && launcher._scrollTarget === null,
             'filtering must cancel wheel motion');
+        // Scroll a full results page out of view, then edit the query without
+        // reducing the result count. Enter must target a tile we can see.
+        move(30, 30);
+        launcher._entry.set_text('Popup Test');
+        await wait(200);
+        launcher._focusResult(launcher._visibleButtons.length - 1);
+        launcher._entry.grab_key_focus();
+        check(adjustment.value > adjustment.page_size, 'the old selection must be well below the top');
+        launcher._entry.set_text('Popup Test ');
+        await wait(200);
+        let target;
+        const activate = launcher._activateButton;
+        try {
+            launcher._activateButton = item => {
+                target = item;
+            };
+            launcher._onEntryKeyPress({get_key_symbol: () => Clutter.KEY_Return});
+            check(target === launcher._visibleButtons[0] && adjustment.value === 0 &&
+                launcher._isBadgeOnScreen(target), 'Enter after editing must choose the visible first result');
+            launcher._entry.set_text('no-fixture-matches-this-query');
+            launcher._onEntryKeyPress({get_key_symbol: () => Clutter.KEY_KP_Enter});
+            check(!target && launcher._selectedIndex === -1, 'an empty search cannot launch an old result');
+        } finally {
+            launcher._activateButton = activate;
+        }
         result.keyboardAndSearch = 'pass';
 
         adjustment = await open();
