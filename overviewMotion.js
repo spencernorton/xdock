@@ -55,19 +55,6 @@ class PauseGuard {
     }
 }
 
-function smoothTransition(transition, pauseGuard) {
-    if (!transition)
-        return;
-    const rates = global.stage.peek_stage_views().map(view => view.get_refresh_rate());
-    const hold = lateFrameHolder(1000 / Math.max(60, ...rates));
-    transition.connect('new-frame', (_timeline, elapsed) => {
-        pauseGuard.moved();
-        const held = hold(elapsed);
-        if (held !== elapsed)
-            transition.advance(held);
-    });
-}
-
 /**
  * Smooths the zoom in and out of the overview.
  *
@@ -81,6 +68,30 @@ export class OverviewMotion {
         this._hidden = [];
         this._laterId = 0;
         this._pauseGuard = new PauseGuard();
+        this._disconnectTransition = null;
+    }
+
+    _smoothTransition(transition) {
+        this._disconnectTransition?.();
+        if (!transition)
+            return;
+
+        // Shell owns the transition. It may keep animating across an
+        // extension reload or replace this transition on reversal.
+        const rates = global.stage.peek_stage_views().map(view => view.get_refresh_rate());
+        const hold = lateFrameHolder(1000 / Math.max(60, ...rates));
+        const frame = transition.connect('new-frame', (_timeline, elapsed) => {
+            this._pauseGuard.moved();
+            const held = hold(elapsed);
+            if (held !== elapsed)
+                transition.advance(held);
+        });
+        const stopped = transition.connect('stopped', () => this._disconnectTransition?.());
+        this._disconnectTransition = () => {
+            this._disconnectTransition = null;
+            transition.disconnect(frame);
+            transition.disconnect(stopped);
+        };
     }
 
     /**
@@ -102,14 +113,14 @@ export class OverviewMotion {
             controls, 'animateToOverview',
             function (originalMethod, ...args) {
                 originalMethod.call(this, ...args);
-                smoothTransition(this._stateAdjustment.get_transition('value'), motion._pauseGuard);
+                motion._smoothTransition(this._stateAdjustment.get_transition('value'));
             },
         ], [
             controls, 'animateFromOverview',
             function (originalMethod, ...args) {
                 motion.finish();
                 originalMethod.call(this, ...args);
-                smoothTransition(this._stateAdjustment.get_transition('value'), motion._pauseGuard);
+                motion._smoothTransition(this._stateAdjustment.get_transition('value'));
             },
         ]);
         /* eslint-enable no-invalid-this */
@@ -125,15 +136,24 @@ export class OverviewMotion {
 
         for (const {_background: background} of spaces) {
             if (background) {
-                this._hide(background,
-                    () => background.set_style('box-shadow: none;'),
-                    () => background.set_style(null));
+                const original = background.style;
+                const separator = original && !original.trimEnd().endsWith(';') ? '; ' : '';
+                const hidden = `${original ?? ''}${separator}box-shadow: none;`;
+                this._hide(background, () => background.set_style(hidden), () => {
+                    if (background.style === hidden)
+                        background.set_style(original);
+                });
             }
         }
         for (const {_windows: windows} of spaces) {
             for (const {_icon: icon} of windows ?? []) {
-                if (icon)
-                    this._hide(icon, () => (icon.opacity = 0), () => (icon.opacity = 255));
+                if (icon) {
+                    const {opacity} = icon;
+                    this._hide(icon, () => (icon.opacity = 0), () => {
+                        if (!icon.opacity)
+                            icon.opacity = opacity;
+                    });
+                }
             }
         }
         if (!this._hidden.length)
@@ -175,7 +195,8 @@ export class OverviewMotion {
     }
 
     destroy() {
-        this.finish();
+        this._disconnectTransition?.();
         this._pauseGuard.destroy();
+        this.finish();
     }
 }
