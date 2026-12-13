@@ -396,9 +396,11 @@ export class AppGridLauncher {
         this._suppressEntryChange = false;
         this._restoreFocusOnClose = false;
         this._idleSources = new Set();
-        this._layoutTask = new DeferredTask(
+        const beforeRedraw = () => new DeferredTask(
             callback => Utils.laterAdd(Meta.LaterType.BEFORE_REDRAW, callback),
             id => Utils.laterRemove(id));
+        this._layoutTask = beforeRedraw();
+        this._selectionTask = beforeRedraw();
         this._cacheReleaseTask = new DeferredTask(
             callback => GLib.timeout_add(GLib.PRIORITY_LOW, CLOSED_CACHE_DELAY, () => {
                 callback();
@@ -1695,6 +1697,7 @@ export class AppGridLauncher {
         this._destroyed = true;
         this._tryCleanup('drawer deletion dialog', () => this._deleteDialog?.close());
         this._tryCleanup('layout callback', () => this._layoutTask?.deactivate());
+        this._tryCleanup('selection callback', () => this._selectionTask?.deactivate());
         this._tryCleanup('launcher prewarm', () => this._prewarmTask?.deactivate());
         this._tryCleanup('idle sources', () => this._cancelIdleSources());
         this._tryCleanup('drag monitor', () => this._removeDragMonitor());
@@ -2075,6 +2078,8 @@ export class AppGridLauncher {
         this._resizeRequest = null;
         this._hoverLabelIcon = null;
         this._tryCleanup('pending layout callback', () => this._layoutTask?.cancel());
+        this._tryCleanup('pending drawer refresh', () => this._drawerRefresh?.cancel());
+        this._deferredDrawerRender = false;
         this._tryCleanup('pending cache release', () => this._cacheReleaseTask?.cancel());
         const menu = this._menu;
         const menuManager = this._menuManager;
@@ -2525,6 +2530,7 @@ export class AppGridLauncher {
     }
 
     _stopSmoothScroll() {
+        this._selectionTask?.cancel();
         this._scrollView?.vadjustment?.remove_transition('value');
         this._scrollTarget = null;
     }
@@ -2534,6 +2540,7 @@ export class AppGridLauncher {
         if (!adjustment || event.get_flags() & Clutter.EventFlags.FLAG_POINTER_EMULATED)
             return Clutter.EVENT_PROPAGATE;
 
+        this._selectionTask?.cancel();
         const direction = event.get_scroll_direction();
         let delta;
         if (direction === Clutter.ScrollDirection.UP) {
@@ -2976,7 +2983,8 @@ export class AppGridLauncher {
             return;
 
         this._stopSmoothScroll();
-        const previousButton = this._visibleButtons[this._selectedIndex];
+        const previousIndex = this._selectedIndex;
+        const previousButton = this._visibleButtons[previousIndex];
         // A new search starts at the top, even when it matches the same IDs.
         // Background changes preserve the user's current app instead.
         const previousId = resetSelection ? null : previousButton?._app?.get_id();
@@ -3044,13 +3052,21 @@ export class AppGridLauncher {
         else
             this._selectedIndex = this._visibleButtons.length ? 0 : -1;
         this._updateSelection();
-        if (resetSelection && this._scrollView.vadjustment)
+        if (preservedIndex < 0 && this._scrollView.vadjustment)
             this._scrollView.vadjustment.value = 0;
         if (restoreResultFocus) {
             if (preservedIndex >= 0)
                 this._visibleButtons[this._selectedIndex].grab_key_focus();
             else
                 this._entry.grab_key_focus();
+        }
+        if (preservedIndex >= 0 && preservedIndex !== previousIndex) {
+            // Reattached buttons still have their old allocation until layout.
+            const selected = this._visibleButtons[preservedIndex];
+            this._selectionTask.schedule(() => {
+                if (this.isOpen && selected === this._visibleButtons[this._selectedIndex])
+                    this._ensureSelectionVisible();
+            });
         }
         this._updateStatus(total);
     }
@@ -3147,10 +3163,8 @@ export class AppGridLauncher {
             return false;
 
         this._deferredDrawerRender = false;
-        if (this.isOpen && this._sidebar) {
-            this._renderDrawers();
-            this._renderResults(this._entry?.get_text() ?? '');
-        }
+        this._drawerRefresh.cancel();
+        this._invalidateDrawers();
         return true;
     }
 

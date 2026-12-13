@@ -17,7 +17,7 @@ function fixture({redraw = () => {}, writable = true, hidden = true} = {}) {
         get_strv: () => [...state.children],
         set_strv(key, value) {
             assert.equal(key, 'folder-children');
-            if (!writable)
+            if (!writable || state.locked)
                 return false;
             state.writes++;
             state.children = [...value];
@@ -70,6 +70,18 @@ test('a failed grid rebuild restores the drawer without undoing other changes', 
     });
     assert.throws(() => drawers.removeApp('b', 'last'), /redraw failed/);
     assert.deepEqual(state.children, ['new', 'b', 'c']);
+});
+
+test('a refused restore reports the write failure and preserves the redraw exception', () => {
+    const {drawers, errors} = fixture({
+        redraw(s) {
+            s.locked = true;
+            throw new Error('redraw failed');
+        },
+    });
+    assert.throws(() => drawers.removeApp('b', 'last'), /redraw failed/);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0].message, /restore the drawer/);
 });
 
 test('a drawer restored during redisplay is neither moved nor duplicated', () => {

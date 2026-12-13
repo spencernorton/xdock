@@ -89,7 +89,13 @@ export async function run() {
             throw new Error('expected to disable during a zoom');
         try {
             await shell.disableExtension(uuid);
-            if (extension.state !== 2)
+            // Shell 51 serializes settings changes, so disabling may complete
+            // in a later turn of the main loop.
+            for (let i = 0; i < 30 && extension.state !== 2; i++) {
+                // eslint-disable-next-line no-await-in-loop
+                await wait(10);
+            }
+            if (extension.state !== 2 || !Main.overview.animationInProgress)
                 throw new Error('the dock must disable during a zoom');
             const last = guard._moved;
             await settle(true);

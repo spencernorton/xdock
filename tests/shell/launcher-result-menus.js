@@ -105,6 +105,24 @@ export async function run() {
         global.settings.set_strv('favorite-apps', ['xdock-popup-test-00.desktop']);
         await wait(200);
         check(launcher._visibleButtons[3] === unpinned, 'unpinning must restore the original order');
+        // A background reorder can move the selected result by several
+        // pages while the keyboard is still in the search entry.
+        move(30, 30);
+        await wait(100);
+        const last = launcher._visibleButtons.at(-1);
+        launcher._focusResult(launcher._visibleButtons.length - 1);
+        launcher._entry.grab_key_focus();
+        for (const added of [true, false]) {
+            const next = ['xdock-popup-test-00.desktop'];
+            if (added)
+                next.push(last.app.get_id());
+            global.settings.set_strv('favorite-apps', next);
+            // eslint-disable-next-line no-await-in-loop
+            await wait(200);
+            check(launcher._visibleButtons[launcher._selectedIndex] === last &&
+                launcher._isBadgeOnScreen(last), 'a background reorder must keep the selection visible');
+        }
+        result.visibleSelection = 'pass';
         // A real metadata or policy refresh must still discard stale actors.
         launcher._invalidateCatalog();
         await wait(150);
