@@ -321,3 +321,42 @@ test('tooltip position uses the new caption size rather than old allocation', ()
     assert.deepEqual(instance._hoverLabel.position, [224, 162]);
     assert.equal(instance._hoverLabelIcon, icon);
 });
+
+test('favorite changes reuse a large catalog but cannot mask a pending permission refresh', () => {
+    const instance = launcher();
+    const entries = Array.from({length: 391}, (_, i) => ({
+        id: String(i), name: String(i).padStart(3, '0'), favorite: false,
+    }));
+    const original = entries.at(-1);
+    let reads = 0;
+    let clears = 0;
+    Object.assign(instance, {
+        _appFavorites: {getFavoriteMap: () => ({390: true})},
+        _catalog: entries,
+        _catalogDirty: false,
+        _favoritesDirty: true,
+        _clearButtonPool() { clears++; },
+        _readCatalog() {
+            reads++;
+            return entries.filter(entry => entry !== original);
+        },
+    });
+    instance._refreshCatalog();
+    assert.equal(instance._catalog[0], original);
+    assert.equal(reads, 0);
+    assert.equal(clears, 0);
+
+    // One full refresh wins in either order, even when neither event can
+    // render until a drag ends.
+    instance._invalidateCatalog();
+    instance._favoritesDirty = true;
+    instance._requestCatalogRender();
+    assert.ok(instance._deferredCatalogRender);
+    assert.equal(reads, 0);
+    instance._draggingIcon = null;
+    instance._refreshCatalog();
+    instance._refreshCatalog();
+    assert.equal(reads, 1);
+    assert.equal(clears, 1);
+    assert.equal(instance._catalog.includes(original), false);
+});

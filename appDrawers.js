@@ -53,14 +53,30 @@ function gridFolderIcon(id) {
  * existed are listed and mutable, by design.
  */
 export class DrawerStore {
-    constructor() {
+    constructor(onFolderChanged = null) {
+        this._onFolderChanged = onFolderChanged;
         this._settings = new Gio.Settings({schema_id: FOLDERS_SCHEMA});
         this._folderSettingsCache = new Map();
     }
 
     destroy() {
-        this._folderSettingsCache.clear();
+        this._onFolderChanged = null;
+        this._prune(new Set());
         this._settings = null;
+    }
+
+    pruneRemoved() {
+        this._prune(new Set(this._settings.get_strv('folder-children')));
+    }
+
+    _prune(children) {
+        for (const [id, {folder, handler}] of this._folderSettingsCache) {
+            if (!children.has(id)) {
+                if (handler)
+                    folder.disconnect(handler);
+                this._folderSettingsCache.delete(id);
+            }
+        }
     }
 
     get settings() {
@@ -68,14 +84,20 @@ export class DrawerStore {
     }
 
     _folderSettings(id) {
-        let folder = this._folderSettingsCache.get(id);
-        if (!folder) {
-            folder = new Gio.Settings({
-                schema_id: FOLDER_SCHEMA,
-                path: `${FOLDER_PATH}${id}/`,
-            });
-            this._folderSettingsCache.set(id, folder);
-        }
+        const cached = this._folderSettingsCache.get(id);
+        if (cached)
+            return cached.folder;
+
+        const folder = new Gio.Settings({
+            schema_id: FOLDER_SCHEMA,
+            path: `${FOLDER_PATH}${id}/`,
+        });
+        // Connect before reading the keys. GSettings only notifies a
+        // listener about keys read since that listener connected.
+        const handler = this._onFolderChanged
+            ? folder.connect('changed', (_folder, key) => this._onFolderChanged(id, key))
+            : 0;
+        this._folderSettingsCache.set(id, {folder, handler});
         return folder;
     }
 
@@ -129,7 +151,8 @@ export class DrawerStore {
     // category-driven folders are never touched.
     _isManageableDrawer(id) {
         try {
-            return isUserDrawer(this._snapshot(id));
+            return this._settings.get_strv('folder-children').includes(id) &&
+                isUserDrawer(this._snapshot(id));
         } catch {
             return false;
         }
@@ -255,7 +278,8 @@ export class DrawerStore {
         if (!apps.includes(appId))
             return false;
 
-        folder.set_strv('apps', apps.filter(item => item !== appId));
+        if (!folder.set_strv('apps', apps.filter(item => item !== appId)))
+            return false;
 
         // With no app left to show in a folder, the Shell's app grid hides the
         // folder's icon, and its next rebuild then destroys that hidden icon
@@ -263,13 +287,34 @@ export class DrawerStore {
         // leaves the grid the way a deleted folder's does: the folder is out
         // of folder-children for one rebuild, and then back where it was.
         const icon = gridFolderIcon(id);
-        if (icon && !icon.visible) {
-            const children = this._settings.get_strv('folder-children');
-            this._settings.set_strv('folder-children', children.filter(item => item !== id));
-            gridAppDisplay()._redisplay();
-            this._settings.set_strv('folder-children', children);
-        }
+        if (icon && !icon.visible)
+            this._refreshHiddenFolder(id);
         return true;
+    }
+
+    _refreshHiddenFolder(id) {
+        const display = gridAppDisplay();
+        const settings = this._settings;
+        const children = settings.get_strv('folder-children');
+        const index = children.indexOf(id);
+        if (index < 0 || typeof display?._redisplay !== 'function')
+            return;
+        if (!settings.set_strv('folder-children', children.filter(item => item !== id)))
+            return;
+
+        try {
+            display._redisplay();
+        } finally {
+            // A redraw can throw or change other folders synchronously.
+            // Restore only this drawer, before its next surviving sibling.
+            const current = settings.get_strv('folder-children');
+            if (!current.includes(id)) {
+                const next = children.slice(index + 1).find(child => current.includes(child));
+                current.splice(next === undefined ? current.length : current.indexOf(next), 0, id);
+                if (!settings.set_strv('folder-children', current))
+                    logError(new Error('Could not restore the drawer after refreshing the app grid'));
+            }
+        }
     }
 
     /**

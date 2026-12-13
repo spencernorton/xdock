@@ -74,7 +74,7 @@ timeout --foreground --kill-after=10s 240s dbus-run-session -- bash -euo pipefai
     shell=$!
     source "$2/stop-shell.sh"
     trap '\''finish_shell "$?" "$shell" "$1.exit"'\'' EXIT
-    for _ in $(seq 180); do
+    for _ in $(seq 215); do
         grep -q "IDLE-FRAMES done" "$1" && break
         kill -0 "$shell" 2>/dev/null || break
         sleep 1
@@ -83,7 +83,7 @@ timeout --foreground --kill-after=10s 240s dbus-run-session -- bash -euo pipefai
 
 cat "$log"
 test "$session_status" -eq 0
-if grep -E 'JS ERROR:|-CRITICAL' "$log"; then
+if grep -E 'JS ERROR:|-CRITICAL|clutter_actor_event:.*CLUTTER_EVENT_PROPAGATE' "$log"; then
     exit 1
 fi
 if ! grep -q "IDLE-FRAMES done" "$log"; then

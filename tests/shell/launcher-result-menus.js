@@ -76,18 +76,24 @@ export async function run() {
 
         const launcherGrabs = Main.modalCount;
         const pinned = new Set(global.settings.get_strv('favorite-apps'));
-        const unpinned = launcher._visibleButtons.find(item => !pinned.has(item.app.get_id()));
+        const buttons = new Set(launcher._visibleButtons);
+        const unpinned = launcher._visibleButtons.filter(item => !pinned.has(item.app.get_id()))[2];
+        const appId = unpinned.app.get_id();
         await click(Clutter.BUTTON_SECONDARY, middle(unpinned));
         check(launcher._iconMenuOpen && shownAppMenus() === 1, 'right-click must open the result menu');
         const pinItem = unpinned._menu._getMenuItems()
             .find(item => item.label?.text === 'Pin to Dock' && item.visible);
         check(pinItem, 'an unpinned result must offer Pin to Dock');
         await click(Clutter.BUTTON_PRIMARY, middle(pinItem));
-        check(global.settings.get_strv('favorite-apps').includes(unpinned.app.get_id()),
+        check(global.settings.get_strv('favorite-apps').includes(appId),
             'Pin to Dock must pin the application');
         check(!launcher._iconMenuOpen && shownAppMenus() === 0 && Main.modalCount === launcherGrabs,
             `choosing an item must close its menu: ${shownAppMenus()} menus, ${Main.modalCount} grabs`);
         check(launcher.isOpen, 'closing a result menu must leave the launcher open');
+        check(launcher._visibleButtons[1] === unpinned &&
+            launcher._visibleButtons.length === buttons.size &&
+            launcher._visibleButtons.every(item => buttons.has(item)),
+        'pinning must reorder existing results without rebuilding their actors');
         result.chosenItem = 'pass';
 
         await click(Clutter.BUTTON_SECONDARY, middle(launcher._visibleButtons[2]));
@@ -96,6 +102,14 @@ export async function run() {
         check(!launcher._iconMenuOpen && shownAppMenus() === 0 && Main.modalCount === launcherGrabs,
             `a click in the grid must close a later result menu: ${shownAppMenus()} menus`);
         check(launcher.isOpen, 'dismissing a result menu must not activate the result under it');
+        global.settings.set_strv('favorite-apps', ['xdock-popup-test-00.desktop']);
+        await wait(200);
+        check(launcher._visibleButtons[3] === unpinned, 'unpinning must restore the original order');
+        // A real metadata or policy refresh must still discard stale actors.
+        launcher._invalidateCatalog();
+        await wait(150);
+        check(launcher._visibleButtons.every(item => !buttons.has(item)),
+            'metadata refresh must rebuild even when desktop IDs match');
         result.laterMenu = 'pass';
         return result;
     } finally {
