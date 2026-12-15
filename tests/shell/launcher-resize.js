@@ -161,6 +161,20 @@ export async function run() {
         const [buttonX] = manager.mainDock.dash.showAppsButton.get_transformed_position();
         const buttonCenter = buttonX + manager.mainDock.dash.showAppsButton.get_transformed_size()[0] / 2;
         const centred = Math.abs(taller.x + taller.width / 2 - buttonCenter) <= 2;
+        const results = new Set(launcher._visibleButtons);
+        const geometryStyles = [
+            launcher._header?.style,
+            launcher._footer?.style,
+            launcher._sidebar?.style,
+            launcher._box.style,
+            launcher._scrollView.style,
+        ];
+        let detachedResults = 0;
+        const grid = launcher._grid;
+        const childRemoved = grid.connect('child-removed', (_actor, child) => {
+            if (results.has(child))
+                detachedResults++;
+        });
         let lastEdge = taller.x + taller.width;
         let edgeStep = 0;
         const edgeSampler = global.stage.connect('after-paint', () => {
@@ -171,13 +185,26 @@ export async function run() {
             edgeStep = Math.max(edgeStep, Math.abs(edge - lastEdge));
             lastEdge = edge;
         });
-        await drag({x: taller.x + taller.width - 3, y: taller.y + taller.height / 2},
-            {x: taller.x + taller.width - 3 + 120, y: taller.y + taller.height / 2});
-        global.stage.disconnect(edgeSampler);
+        try {
+            await drag({x: taller.x + taller.width - 3, y: taller.y + taller.height / 2},
+                {x: taller.x + taller.width - 3 + 120, y: taller.y + taller.height / 2});
+        } finally {
+            global.stage.disconnect(edgeSampler);
+            grid.disconnect(childRemoved);
+        }
         const wider = surface();
         const centredAfter = Math.abs(wider.x + wider.width / 2 - buttonCenter) <= 2;
         const edgeError = Math.abs(wider.x + wider.width - taller.x - taller.width - 120);
         check(size().columns > start.columns, `dragging out must add columns: ${size().columns}`);
+        check(geometryStyles[0] === launcher._header?.style &&
+            geometryStyles[1] === launcher._footer?.style &&
+            geometryStyles[2] === launcher._sidebar?.style &&
+            geometryStyles[3] === launcher._box.style &&
+            geometryStyles[4] === launcher._scrollView.style,
+        'resizing must leave the launcher styles cached');
+        check(results.size > 0 && detachedResults === 0 &&
+            launcher._visibleButtons.every(tile => results.has(tile)),
+        `column changes must keep results attached: ${detachedResults} detached`);
         check(edgeError <= 1.5,
             `the right edge must follow the pointer: ${taller.x + taller.width} -> ${wider.x + wider.width} ` +
             `(${centred ? 'centred' : 'held'} -> ${centredAfter ? 'centred' : 'held'})`);
