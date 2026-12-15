@@ -4,6 +4,8 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+- The package recommends `norvi-archive-keyring`, names NorviTech as its maintainer and links the repository under its current address.
+
 ## 2.9.0 — 2026-12-12
 
 - Share pending handler lookups when opening Trash or mounted locations. Keep paths, volume labels and provider messages out of location lookup diagnostics.

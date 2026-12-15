@@ -1142,7 +1142,7 @@ export default class DockPreferences extends ExtensionPreferences {
         box.append(new Gtk.LinkButton({
             label: __('Webpage'),
             halign: Gtk.Align.CENTER,
-            uri: 'https://github.com/spencercnorton/xdock',
+            uri: 'https://github.com/spencernorton/xdock',
         }));
 
         box.append(new Gtk.Label({

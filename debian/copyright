@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: xdock
-Source: https://github.com/spencercnorton/xdock
+Source: https://github.com/spencernorton/xdock
 Comment:
  XDock is a fork of Dash to Dock, https://github.com/micheleg/dash-to-dock,
  at commit 248d42bb64c5e4d21203562f2ef68baf8c9ff083, whose history the source

@@ -1,7 +1,7 @@
 Source: gnome-shell-extension-xdock
 Section: gnome
 Priority: optional
-Maintainer: Norvi <apt@globalentry.systems>
+Maintainer: NorviTech <apt@globalentry.systems>
 Build-Depends: debhelper-compat (= 13), gettext, libglib2.0-bin, sassc
 Standards-Version: 4.7.2
 Homepage: https://github.com/spencernorton/xdock
@@ -13,7 +13,7 @@ Depends:
  ${misc:Depends},
  gnome-shell (>= 50~),
  gnome-shell (<< 52~)
-Recommends: gnome-rounded-blur (>= 2.2.0~)
+Recommends: gnome-rounded-blur (>= 2.2.0~), norvi-archive-keyring
 Description: GNOME Shell extension: the NorviOS dock and app launcher
  A dock for GNOME Shell, based on Dash to Dock: pinned and running apps at
  the edge of the screen, window previews, intelligent autohide and
