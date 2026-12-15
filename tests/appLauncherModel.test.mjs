@@ -334,6 +334,16 @@ assert.match(layoutChangedBody, /this\._layoutTask\.schedule\(/);
 assert.doesNotMatch(layoutChangedBody, /_applyResponsiveLayout\(/);
 assert.match(launcherSource, /pending layout callback[\s\S]*_layoutTask\?\.cancel\(\)/);
 
+// Drag resize coalesces pointer motion to one BEFORE_REDRAW pass per frame and
+// cancels cleanly on teardown, release, cancel and reset.
+const updateResizeBody = launcherSource.slice(
+    launcherSource.indexOf('    _updateResize(event)'),
+    launcherSource.indexOf('    _flushPendingResize()'));
+assert.match(updateResizeBody, /this\._resizeTask\?\.schedule\(/);
+assert.doesNotMatch(updateResizeBody, /_applyResize\(/);
+assert.match(launcherSource, /pending resize callback[\s\S]*_resizeTask\?\.cancel\(\)/);
+assert.match(launcherSource, /resize callback[\s\S]*_resizeTask\?\.deactivate\(\)/);
+
 // All launcher idles go through one owned registry; raw idle_add may appear
 // only inside that helper, and destroy cancels what has not dispatched.
 assert.equal([...launcherSource.matchAll(/GLib\.idle_add\(/g)].length, 1);

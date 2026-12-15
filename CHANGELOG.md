@@ -4,6 +4,7 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+- Keep the Apps launcher smooth while resizing: coalesce pointer motion to one layout pass per frame, size the results container without re-cascading styles across app tiles, and reflow grid columns in place without detaching buttons.
 - The package recommends `norvi-archive-keyring`, names NorviTech as its maintainer and links the repository under its current address.
 
 ## 2.9.0 — 2026-12-12

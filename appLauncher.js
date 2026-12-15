@@ -387,6 +387,9 @@ export class AppGridLauncher {
         // drag ends and the size is saved.
         this._resize = null;
         this._resizeRequest = null;
+        this._pendingResizeCoords = null;
+        this._appliedBoxWidth = null;
+        this._appliedScrollHeight = null;
         this._lastRimPress = null;
         this._magnifyDash = null;
         this._magnifyDashDestroyId = 0;
@@ -401,6 +404,7 @@ export class AppGridLauncher {
             id => Utils.laterRemove(id));
         this._layoutTask = beforeRedraw();
         this._selectionTask = beforeRedraw();
+        this._resizeTask = beforeRedraw();
         this._cacheReleaseTask = new DeferredTask(
             callback => GLib.timeout_add(GLib.PRIORITY_LOW, CLOSED_CACHE_DELAY, () => {
                 callback();
@@ -1698,6 +1702,7 @@ export class AppGridLauncher {
         this._tryCleanup('drawer deletion dialog', () => this._deleteDialog?.close());
         this._tryCleanup('layout callback', () => this._layoutTask?.deactivate());
         this._tryCleanup('selection callback', () => this._selectionTask?.deactivate());
+        this._tryCleanup('resize callback', () => this._resizeTask?.deactivate());
         this._tryCleanup('launcher prewarm', () => this._prewarmTask?.deactivate());
         this._tryCleanup('idle sources', () => this._cancelIdleSources());
         this._tryCleanup('drag monitor', () => this._removeDragMonitor());
@@ -1717,6 +1722,7 @@ export class AppGridLauncher {
         this._parentalControls = null;
         this._interfaceSettings = null;
         this._layoutTask = null;
+        this._resizeTask = null;
     }
 
     _tryCleanup(resource, callback) {
@@ -2076,8 +2082,12 @@ export class AppGridLauncher {
         this._cancelDragClose();
         this._resize = null;
         this._resizeRequest = null;
+        this._pendingResizeCoords = null;
+        this._appliedBoxWidth = null;
+        this._appliedScrollHeight = null;
         this._hoverLabelIcon = null;
         this._tryCleanup('pending layout callback', () => this._layoutTask?.cancel());
+        this._tryCleanup('pending resize callback', () => this._resizeTask?.cancel());
         this._tryCleanup('pending drawer refresh', () => this._drawerRefresh?.cancel());
         this._deferredDrawerRender = false;
         this._tryCleanup('pending cache release', () => this._cacheReleaseTask?.cancel());
@@ -2246,15 +2256,34 @@ export class AppGridLauncher {
         this._gridHeight = layout.gridHeight;
         this._cellWidth = layout.cellWidth;
         this._iconSize = layout.iconSize;
-        this._header?.set_style(`height: ${headerHeight}px;`);
-        this._footer?.set_style(`height: ${FOOTER_HEIGHT}px;`);
-        this._sidebar?.set_style(`width: ${layout.sidebarWidth}px;`);
-        this._box.set_style(`width: ${layout.width}px;`);
-        // height, not max-height: the popup is one size on a given monitor no
-        // matter how many results are showing. Result actors carry y_expand
-        // false so the homogeneous rows keep their natural height instead of
-        // stretching to fill this box when only a few apps match.
-        this._scrollView.set_style(`height: ${layout.gridHeight}px;`);
+        const setStyleIfChanged = (actor, style) => {
+            if (actor && actor.style !== style)
+                actor.set_style(style);
+        };
+        setStyleIfChanged(this._header, `height: ${headerHeight}px;`);
+        setStyleIfChanged(this._footer, `height: ${FOOTER_HEIGHT}px;`);
+        setStyleIfChanged(this._sidebar, `width: ${layout.sidebarWidth}px;`);
+        // The layout supplies content dimensions. Set actor sizes directly with
+        // their theme insets instead of inline styles so resizing keeps styles
+        // cached across the entire result grid.
+        const boxTheme = this._box.get_theme_node();
+        const boxWidth = layout.width + boxTheme.get_horizontal_padding() +
+            boxTheme.get_border_width(St.Side.LEFT) + boxTheme.get_border_width(St.Side.RIGHT);
+        if (this._appliedBoxWidth !== boxWidth) {
+            this._appliedBoxWidth = boxWidth;
+            this._box.set_width(boxWidth);
+        }
+        // Fixed height, not max-height: the popup is one size on a given
+        // monitor no matter how many results are showing. Result actors carry
+        // y_expand false so the homogeneous rows keep their natural height
+        // instead of stretching to fill this box when only a few apps match.
+        const scrollTheme = this._scrollView.get_theme_node();
+        const scrollHeight = layout.gridHeight + scrollTheme.get_vertical_padding() +
+            scrollTheme.get_border_width(St.Side.TOP) + scrollTheme.get_border_width(St.Side.BOTTOM);
+        if (this._appliedScrollHeight !== scrollHeight) {
+            this._appliedScrollHeight = scrollHeight;
+            this._scrollView.set_height(scrollHeight);
+        }
 
         if (iconSizeChanged) {
             this._clearButtonPool();
@@ -2426,6 +2455,19 @@ export class AppGridLauncher {
 
     _updateResize(event) {
         const [x, y] = event.get_coords();
+        this._pendingResizeCoords = {x, y};
+        // High-rate mice can deliver several motion events before the stage
+        // paints. Coalesce to one layout pass per compositor frame.
+        this._resizeTask?.schedule(() => this._flushPendingResize());
+    }
+
+    _flushPendingResize() {
+        const coords = this._pendingResizeCoords;
+        this._pendingResizeCoords = null;
+        if (!coords || !this._resize || !this._menu)
+            return;
+
+        const {x, y} = coords;
         const {edge, offset, chrome, saved} = this._resize;
         const [sourceX, sourceY] = this._sourceButton.get_transformed_position();
         const [sourceWidth, sourceHeight] = this._sourceButton.get_transformed_size();
@@ -2455,6 +2497,8 @@ export class AppGridLauncher {
     // below what the pointer asked for, and only along the axes dragged: a
     // drag of the top edge leaves the width following the default.
     _endResize() {
+        this._resizeTask?.cancel();
+        this._flushPendingResize();
         const {edge, start} = this._resize;
         this._resize = null;
         if (this._settings) {
@@ -2476,6 +2520,8 @@ export class AppGridLauncher {
         if (!this._resize)
             return;
 
+        this._resizeTask?.cancel();
+        this._pendingResizeCoords = null;
         this._resize = null;
         this._resizeRequest = null;
         if (apply)
@@ -2483,6 +2529,8 @@ export class AppGridLauncher {
     }
 
     _resetSize() {
+        this._resizeTask?.cancel();
+        this._pendingResizeCoords = null;
         this._resize = null;
         this._resizeRequest = null;
         this._settings?.reset('launcher-grid-width');
@@ -3007,19 +3055,36 @@ export class AppGridLauncher {
             nextIds.every((id, index) => id === visibleIds[index]);
 
         if (!sameResults || this._layoutDirty) {
-            for (const button of this._visibleButtons) {
-                if (button.get_parent() === this._grid)
-                    this._grid.remove_child(button);
-            }
+            const gridLayout = this._grid.layout_manager;
             this._gridFillers.forEach(filler => filler.destroy());
             this._gridFillers = [];
 
-            this._visibleButtons = items.map((entry, index) => {
-                const button = this._getAppButton(entry);
-                const {column, row} = getGridPosition(index, this._columns, rtl);
-                this._grid.layout_manager.attach(button, column, row, 1, 1);
-                return button;
-            });
+            if (sameResults && this._visibleButtons.every(button => button.get_parent() === this._grid)) {
+                // A column change keeps the same result actors attached and
+                // preserves focus and cached tile styles.
+                this._visibleButtons.forEach((button, index) => {
+                    const {column, row} = getGridPosition(index, this._columns, rtl);
+                    const cell = gridLayout.get_child_meta(this._grid, button);
+                    if (cell.left_attach !== column)
+                        cell.left_attach = column;
+                    if (cell.top_attach !== row)
+                        cell.top_attach = row;
+                });
+            } else {
+                for (const button of this._visibleButtons) {
+                    if (button.get_parent() === this._grid)
+                        this._grid.remove_child(button);
+                }
+                this._visibleButtons = items.map((entry, index) => {
+                    const button = this._getAppButton(entry);
+                    const {column, row} = getGridPosition(index, this._columns, rtl);
+                    gridLayout.attach(button, column, row, 1, 1);
+                    button.remove_style_class_name('selected');
+                    return button;
+                });
+                this._styledSelectionIndex = -1;
+                this._trimButtonPool(new Set(nextIds));
+            }
             // Finish the last row with empty cells. Without them the
             // homogeneous grid has only as many columns as there are results,
             // so a drawer holding one app was given a single row-wide column
@@ -3029,19 +3094,12 @@ export class AppGridLauncher {
             for (let index = items.length; index < items.length + fillerCount; index++) {
                 const filler = new Clutter.Actor({x_expand: true});
                 const {column, row} = getGridPosition(index, this._columns, rtl);
-                this._grid.layout_manager.attach(filler, column, row, 1, 1);
+                gridLayout.attach(filler, column, row, 1, 1);
                 this._gridFillers.push(filler);
             }
-            // Buttons come from the pool and may carry a stale selection class
-            // from an earlier result set, so the cached index is invalid here.
-            // Pooled buttons are re-attached here, so a label anchored to one
-            // that just left the grid would hang in mid-air.
+            // A tile may have moved to a different cell or left the viewport.
             this._hideHoverLabel({animate: false});
-            this._visibleButtons.forEach(button =>
-                button.remove_style_class_name('selected'));
-            this._styledSelectionIndex = -1;
             this._layoutDirty = false;
-            this._trimButtonPool(new Set(nextIds));
         }
 
         const preservedIndex = previousId
