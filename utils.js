@@ -448,15 +448,27 @@ export class InjectionsHandler extends BasicHandler {
         if (!(original instanceof Function))
             throw new Error(`Function ${name}() is not available for ${object}`);
 
-        object[name] = function (...args) {
-            return injectedFunction.call(this, original, ...args);
+        const injection = {active: true, inherited: !Object.hasOwn(object, name)};
+        injection.replacement = function (...args) {
+            return injection.active
+                ? injectedFunction.call(this, original, ...args)
+                : original.apply(this, args);
         };
-        return [object, name, original];
+        object[name] = injection.replacement;
+        return [object, name, original, injection];
     }
 
     _remove(item) {
-        const [object, name, original] = item;
-        object[name] = original;
+        const [object, name, original, injection] = item;
+        injection.active = false;
+        // Another extension may have wrapped ours since. Leave its wrapper in
+        // place: ours now only passes the call on.
+        if (object[name] !== injection.replacement)
+            return;
+        if (injection.inherited)
+            delete object[name];
+        else
+            object[name] = original;
     }
 }
 
