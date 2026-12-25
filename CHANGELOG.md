@@ -4,6 +4,7 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+- Turning the dock off no longer undoes a change that another extension made to the same GNOME Shell function while the dock was on.
 - Keep the Apps launcher smooth while resizing: coalesce pointer motion to one layout pass per frame, size the results container without re-cascading styles across app tiles, and reflow grid columns in place without detaching buttons.
 - The package recommends `norvi-archive-keyring`, names NorviTech as its maintainer and links the repository under its current address.
 
