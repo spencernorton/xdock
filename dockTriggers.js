@@ -1,6 +1,7 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
 import {
+    Clutter,
     GLib,
     Meta,
     Shell,
@@ -37,6 +38,13 @@ export class DockRevealTriggers {
         this._leaveTracker = null;
         this._leaveCursorId = 0;
         this._leaveHoverId = 0;
+        this._onlyStrip = false;
+        this._leaving = false;
+    }
+
+    // The slide-out of a dock that never hides is not a state of the dock.
+    get leaving() {
+        return this._leaving;
     }
 
     get dwellTimeoutId() {
@@ -85,6 +93,9 @@ export class DockRevealTriggers {
 
         const dock = this._dock;
         const {settings} = Docking.DockManager;
+
+        if (!dock.hasMonitor)
+            return;
 
         // Remove barrier in fullscreen with autohide disabled so the pointer
         // cannot get trapped on the monitor edge.
@@ -264,6 +275,9 @@ export class DockRevealTriggers {
         const dock = this._dock;
         const monitor = dock._monitor;
         const box = dock._staticBox;
+        if (this._onlyStrip)
+            return x >= box.x1 && x <= box.x2 && y >= box.y1 && y <= box.y2;
+
         switch (dock._position) {
         case St.Side.LEFT:
             return x <= box.x2 && x >= monitor.x &&
@@ -289,39 +303,124 @@ export class DockRevealTriggers {
             return;
         }
         if (dock._box.hover) {
-            this._stopLeaveMonitor();
+            // From here on autohide follows the pointer. Without autohide
+            // nothing else does.
+            if (dock._autohideIsEnabled)
+                this._stopLeaveMonitor();
             return;
         }
         const [x, y] = global.get_pointer();
-        if (!this._pointerInEdgeBand(x, y)) {
+        if (this._pointerInEdgeBand(x, y))
+            return;
+
+        if (dock._autohideIsEnabled) {
             this._stopLeaveMonitor();
             dock._hoverChanged();
+        } else if (!dock._menuOpened) {
+            this._stopLeaveMonitor();
+            if (Docking.DockManager.settings.dockFixed)
+                this._coverFixedDock();
+            else
+                dock._updateDashVisibility();
         }
     }
 
-    _onPressureSensed() {
-        if (Main.overview.visibleTarget)
-            return;
-
+    // A push against the edge reveals the dock from anywhere along it, so the
+    // whole edge keeps it. For a dock that somebody else brought in only the place
+    // in its strip counts.
+    _startLeaveMonitor(onlyStrip = false) {
         // Event-driven post-trigger monitor: if the user retreats from the
         // dock band before hovering the dock itself, hide immediately when the
         // cursor moves out instead of polling on a 250ms timer.
         this._stopLeaveMonitor();
+        this._onlyStrip = onlyStrip;
         const dock = this._dock;
-        if (!dock._box.hover) {
-            this._leaveTracker = global.backend.get_cursor_tracker();
-            this._leaveCursorId = this._leaveTracker.connect('position-invalidated',
-                () => this._checkPostTriggerLeave());
-            this._leaveHoverId = dock._box.connect('notify::hover', () => {
-                if (dock._box.hover)
-                    this._stopLeaveMonitor();
-            });
-        }
+        if (dock._box.hover && dock._autohideIsEnabled)
+            return;
 
-        dock._show();
+        this._leaveTracker = global.backend.get_cursor_tracker();
+        this._leaveCursorId = this._leaveTracker.connect('position-invalidated',
+            () => this._checkPostTriggerLeave());
+        this._leaveHoverId = dock._box.connect('notify::hover', () => {
+            if (dock._box.hover && dock._autohideIsEnabled)
+                this._stopLeaveMonitor();
+        });
+    }
+
+    _onPressureSensed() {
+        this._show();
+    }
+
+    _show(onlyStrip = false) {
+        if (Main.overview.visibleTarget)
+            return;
+
+        this._startLeaveMonitor(onlyStrip);
+        this._dock._show();
+    }
+
+    reveal() {
+        if (Docking.DockManager.settings.dockFixed)
+            this._uncoverFixedDock();
+        else
+            this._show(true);
+    }
+
+    // A dock that never hides is hidden by the Shell under a full-screen
+    // window. Its strip is reserved, so the dock itself has to stay where it
+    // is: a slide of the container would resize the other windows.
+    _uncoverFixedDock() {
+        const {dash} = this._dock;
+        if (!this._dock.visible)
+            dash.set(this._offScreen());
+        this._leaving = false;
+        this._dock.show();
+        this._startLeaveMonitor(true);
+        dash.ease({
+            translation_x: 0,
+            translation_y: 0,
+            duration: Docking.DockManager.settings.animationTime * 1000,
+            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+        });
+        Docking.DockManager.getDefault().dockVisibilityChanged();
+    }
+
+    _coverFixedDock() {
+        const dock = this._dock;
+        // The full-screen window can be gone, and the dock with it back for good.
+        if (this._leaving || !dock.visible || !dock._monitor.inFullscreen)
+            return;
+
+        this._leaving = true;
+        dock.dash.ease({
+            ...this._offScreen(),
+            duration: Docking.DockManager.settings.animationTime * 1000,
+            mode: Clutter.AnimationMode.EASE_IN_CUBIC,
+            onStopped: () => {
+                // Brought in again, or on its way out with the whole dock.
+                if (!this._leaving)
+                    return;
+                this._leaving = false;
+                dock.dash.set({translation_x: 0, translation_y: 0});
+                Main.layoutManager._updateVisibility();
+            },
+        });
+        Docking.DockManager.getDefault().dockVisibilityChanged();
+    }
+
+    _offScreen() {
+        const {_box: box, _position: position} = this._dock;
+        const [x, y] = {
+            [St.Side.LEFT]: [-box.width, 0],
+            [St.Side.RIGHT]: [box.width, 0],
+            [St.Side.TOP]: [0, -box.height],
+            [St.Side.BOTTOM]: [0, box.height],
+        }[position];
+        return {translation_x: x, translation_y: y};
     }
 
     destroy() {
+        this._leaving = false;
         const errors = runCleanupTasks([
             ['post-trigger leave monitor', () => this._stopLeaveMonitor()],
             ['dock dwell', () => this._stopDockDwell()],

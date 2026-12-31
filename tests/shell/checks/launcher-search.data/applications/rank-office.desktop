@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Office
+GenericName=Office Suite
+Keywords=documents;spreadsheet;
+Comment=Create documents
+Exec=/usr/bin/true office
+Icon=applications-utilities-symbolic

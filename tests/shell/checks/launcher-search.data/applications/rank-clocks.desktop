@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clocks
+GenericName=Clock
+Keywords=timer;alarm;
+Comment=Check the time
+Exec=/usr/bin/true clocks
+Icon=applications-utilities-symbolic

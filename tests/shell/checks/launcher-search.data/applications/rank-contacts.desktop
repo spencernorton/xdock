@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Contacts
+GenericName=Address Book
+Keywords=phone;email;
+Comment=Manage addresses
+Exec=/usr/bin/true contacts
+Icon=applications-utilities-symbolic

@@ -3,12 +3,17 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
+import {extractBlock} from './extractBlock.mjs';
+
 // Exercise the shipped code with controlled GIO completions and a manual clock.
 const source = readFileSync(new URL('../locations.js', import.meta.url), 'utf8');
-const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
-const lookup = section('    prewarmHandlerApp() {', '    _getHandlerAppFromWorker(');
-const log = section('function logLocationError(', 'const NautilusFileOperations2Interface');
-const launch = section('function launchLocation(', '/**');
+const lookup = [
+    extractBlock(source, /^[ \t]*prewarmHandlerApp\s*\(/m),
+    extractBlock(source, /^[ \t]*_requestHandlerApp\s*\(/m),
+    extractBlock(source, /^[ \t]*async launchWhenReady\s*\(/m),
+].join('\n');
+const log = extractBlock(source, /^function logLocationError\s*\(/m);
+const launch = extractBlock(source, /^function launchLocation\s*\(/m);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture() {

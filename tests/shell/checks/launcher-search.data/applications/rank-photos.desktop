@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Photos
+GenericName=Image Viewer
+Keywords=pictures;gallery;
+Comment=Organize photographs
+Exec=/usr/bin/true photos
+Icon=applications-utilities-symbolic

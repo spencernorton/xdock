@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+GenericName=Terminal Emulator
+Keywords=shell;command;
+Comment=Use the command line
+Exec=/usr/bin/true terminal
+Icon=applications-utilities-symbolic

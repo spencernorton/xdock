@@ -79,6 +79,16 @@ export const DashSlideContainer = GObject.registerClass({
         }
     }
 
+    // Room for the panel above a top dock that never hides. The dock can still
+    // be measured after its monitor is gone, until the docks are rebuilt.
+    get panelOffset() {
+        const {monitors, panelBox} = Main.layoutManager;
+        const monitor = monitors[this.monitorIndex];
+        return this.side === St.Side.TOP && Docking.DockManager.settings.dockFixed &&
+            panelBox.x === monitor?.x && panelBox.y === monitor?.y
+            ? Main.panel.height : 0;
+    }
+
     get isSliding() {
         return Boolean(this._slideTimeline?.is_playing() && this._slideSpring.active);
     }
@@ -197,11 +207,7 @@ export const DashSlideContainer = GObject.registerClass({
             childBox.y1 = 0;
             childBox.y2 = childBox.y1 + childHeight;
         } else if (this.side === St.Side.TOP) {
-            const monitor = Main.layoutManager.monitors[this.monitorIndex];
-            let yOffset = 0;
-            if (Main.panel.x === monitor.x && Main.panel.y === monitor.y &&
-                Docking.DockManager.settings.dockFixed)
-                yOffset = Main.panel.height;
+            const yOffset = this.panelOffset;
             childBox.x1 = 0;
             childBox.x2 = childWidth;
             childBox.y1 = (this.slideX - 1) * (childHeight - slideoutSize) + yOffset;
@@ -244,13 +250,8 @@ export const DashSlideContainer = GObject.registerClass({
             minHeight = (minHeight - this._slideoutSize) * this.slideX + this._slideoutSize;
             natHeight = (natHeight - this._slideoutSize) * this.slideX + this._slideoutSize;
 
-            if (this.side === St.Side.TOP && Docking.DockManager.settings.dockFixed) {
-                const monitor = Main.layoutManager.monitors[this.monitorIndex];
-                if (Main.panel.x === monitor.x && Main.panel.y === monitor.y) {
-                    minHeight += Main.panel.height;
-                    natHeight += Main.panel.height;
-                }
-            }
+            minHeight += this.panelOffset;
+            natHeight += this.panelOffset;
         }
         return [minHeight, natHeight];
     }

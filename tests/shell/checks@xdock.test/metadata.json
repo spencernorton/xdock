@@ -1,0 +1,1 @@
+{"uuid": "checks@xdock.test", "name": "XDock checks", "description": "Runs one behaviour check in a private Shell.", "shell-version": ["50", "51"]}

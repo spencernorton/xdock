@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Text Editor
+GenericName=Text Editor
+Keywords=plain;write;
+Comment=Edit text files
+Exec=/usr/bin/true text-editor
+Icon=applications-utilities-symbolic

@@ -129,11 +129,10 @@ export class OverviewIntegration {
         const manager = this._manager;
 
         this._propertyInjections.removeWithLabel(Labels.MAIN_DASH);
-        const defaultDashGetter = Object.getOwnPropertyDescriptor(
-            Main.overview.constructor.prototype, 'dash').get;
+        // Other docks take this one for the Shell's own dash, hide it and squeeze
+        // it to one pixel. So they get the real one, never XDock's.
         this._propertyInjections.addWithLabel(Labels.MAIN_DASH, Main.overview, 'dash', {
-            get: () => Main.overview.isDummy
-                ? manager.mainDock.dash : defaultDashGetter.call(Main.overview),
+            get: () => Main.overview.isDummy ? manager.mainDock.dash : oldDash,
         });
 
         if (Main.overview.isDummy)
@@ -153,6 +152,12 @@ export class OverviewIntegration {
             'notify::height',
             () => oldDash.set_height(1),
         ]);
+
+        // The app grid takes the size of a dragged icon from here.
+        this._propertyInjections.addWithLabel(Labels.MAIN_DASH, oldDash, 'iconSize', {
+            get: () => manager.mainDock.dash.iconSize,
+            set: () => {},
+        });
 
         // Pretend to be the dash so app grid swarm animation originates from
         // XDock's Applications button.

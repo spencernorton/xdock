@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Action Test
+Icon=applications-utilities-symbolic
+Exec=/usr/bin/true
+Actions=example;
+
+[Desktop Action example]
+Name=Example Action
+Exec=/usr/bin/true

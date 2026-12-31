@@ -3,11 +3,12 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
+import {extractBlock} from './extractBlock.mjs';
+
 // Run the shipped async method, controlling only GIO completion/cancellation.
 // In particular a successful operation may already be queued when cancelled.
 const source = readFileSync(new URL('../locations.js', import.meta.url), 'utf8');
-const begin = source.indexOf('    async _updateTrash() {');
-const method = source.slice(begin, source.indexOf('\n    launchAction(', begin));
+const method = extractBlock(source, /^[ \t]*async _updateTrash\s*\(/m);
 const deferred = () => {
     let resolve, reject;
     const promise = new Promise((yes, no) => { resolve = yes; reject = no; });

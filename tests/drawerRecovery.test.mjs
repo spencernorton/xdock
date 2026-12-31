@@ -4,11 +4,12 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 import {isUserDrawer} from '../appLauncherModel.js';
+import {extractBlock} from './extractBlock.mjs';
 
 // Keep the real mutation and cleanup code. Only the settings backend and the
 // Shell grid are stand-ins, so the synchronous failure paths are deterministic.
 const source = readFileSync(new URL('../appDrawers.js', import.meta.url), 'utf8');
-const store = source.slice(source.indexOf('export class DrawerStore') + 'export '.length);
+const store = extractBlock(source, /^export class DrawerStore\b/m).replace(/^export /, '');
 
 function fixture({redraw = () => {}, writable = true, hidden = true} = {}) {
     const errors = [];

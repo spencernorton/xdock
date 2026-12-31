@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+GenericName=Calendar
+Keywords=events;appointments;
+Comment=Manage schedules
+Exec=/usr/bin/true calendar
+Icon=applications-utilities-symbolic

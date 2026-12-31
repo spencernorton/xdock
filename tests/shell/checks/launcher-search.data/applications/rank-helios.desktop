@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Helios
+GenericName=Solar Viewer
+Keywords=sun;space;
+Comment=View solar activity
+Exec=/usr/bin/true helios
+Icon=applications-utilities-symbolic

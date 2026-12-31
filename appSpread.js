@@ -7,7 +7,10 @@ import {
     WorkspaceThumbnail,
 } from './dependencies/shell/ui.js';
 
-import {Utils} from './imports.js';
+import {
+    Docking,
+    Utils,
+} from './imports.js';
 
 const APP_SPREAD_RESTORE_ACTION = 'dock-app-spread-restore';
 
@@ -169,8 +172,9 @@ export class AppSpread {
             ]);
         }
 
-        this._signalHandlers.add(Main.overview.dash.showAppsButton, 'notify::checked', () => {
-            if (Main.overview.dash.showAppsButton.checked)
+        const {showAppsButton} = Docking.DockManager.getDefault().mainDock.dash;
+        this._signalHandlers.add(showAppsButton, 'notify::checked', () => {
+            if (showAppsButton.checked)
                 this._restoreDefaultOverview();
         });
 

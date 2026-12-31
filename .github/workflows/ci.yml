@@ -92,7 +92,8 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends ca-certificates make gettext sassc unzip libglib2.0-bin \
             gnome-shell gnome-shell-common dbus dbus-bin dbus-daemon libgl1-mesa-dri libegl-mesa0 \
-            gsettings-desktop-schemas xwayland at-spi2-core gvfs
+            gsettings-desktop-schemas xwayland at-spi2-core gvfs gir1.2-gtk-4.0 \
+            gir1.2-dbusmenu-glib-0.4 pipewire wireplumber gstreamer1.0-pipewire gir1.2-gstreamer-1.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -110,6 +111,8 @@ jobs:
           dbus-daemon --system --fork
           useradd --create-home tester
           runuser -u tester -- tests/shell/idle-frames.sh _build 2>&1 | tee shell-runtime.log
+      - name: Behaviour checks
+        run: runuser -u tester -- env JOBS=2 tests/shell/checks.sh _build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

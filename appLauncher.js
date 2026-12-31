@@ -5,9 +5,11 @@ import {
     Atk,
     Clutter,
     Gio,
+    GioUnix,
     GLib,
     GObject,
     Meta,
+    Pango,
     Shell,
     St,
 } from './dependencies/gi.js';
@@ -29,23 +31,20 @@ import {
 } from './dependencies/shell/misc.js';
 
 import {
-    QUICK_ACCESS_COUNT,
     SIDEBAR_WIDTH,
     FOOTER_HEIGHT,
     computeGridLayout,
     computeHeaderHeight,
-    fillQuickAccess,
     filterCatalog,
     findResizeEdge,
-    getGridPosition,
-    moveSelection,
     normalizeSearchText,
     planAdjacentDrawerReorder,
     planLauncherResize,
-    trailingCellCount,
     validateDrawerName,
 } from './appLauncherModel.js';
 
+import {LauncherResults, createResultButton, selectResult} from './launcherResults.js';
+import {indexApp} from './launcherSearch.js';
 import {DeferredTask} from './lifecycle.js';
 import {WholeSurfaceRedraw} from './dockBlur.js';
 import {animationsEnabled} from './animationSettings.js';
@@ -83,7 +82,7 @@ const PREWARM_PAINT_TIME = 250;
 const ALL_APPS = Symbol('all-apps');
 
 const DEFAULT_GRID_COLUMNS = 6;
-const DEFAULT_ICON_SIZE = 48;
+const DEFAULT_ICON_SIZE = 60;
 
 // Hover label: named after the dock's own tooltip timing so the two feel alike.
 const HOVER_LABEL_SHOW_TIME = 150;
@@ -132,20 +131,12 @@ class LauncherAppIcon extends AppDisplay.AppIcon {
         super._init(app, {
             isDraggable: true,
             popupMenuSide: Utils.getPosition(),
-            // No caption under the icon. At grid density a title is ellipsised
-            // to the point of being unreadable, so the name is shown as a
-            // floating label on hover instead (see AppGridLauncher._showHoverLabel).
+            // A single caption works in both tile and list layouts.
             showLabel: false,
-            // Moot without a label, but AppViewItem's hover handler re-wraps an
-            // ellipsised title between single- and multi-line, which changes the
-            // item's height. Shell's app grid absorbs that because IconGrid sizes
-            // items fixedly; this launcher uses a homogeneous Clutter.GridLayout
-            // where it relayouts every row on every hover and visibly flickers.
             expandTitleOnHover: false,
         });
 
         this._launcher = launcher;
-        // The launcher's selection and pool bookkeeping keys off _app.
         this._app = app;
         this.add_style_class_name('xdock-app-grid-launcher-item');
 
@@ -212,6 +203,8 @@ class LauncherAppIcon extends AppDisplay.AppIcon {
             this._menu.connect('activate-window', (menu, window) => {
                 if (window)
                     Main.activateWindow(window);
+                // New Window and desktop actions signal activation without a window.
+                this._launcher?.close();
             });
             this._menu.connect('open-state-changed', (menu, isPoppedUp) => {
                 this._launcher?.onIconMenuStateChanged(this, isPoppedUp);
@@ -403,7 +396,15 @@ export class AppGridLauncher {
             callback => Utils.laterAdd(Meta.LaterType.BEFORE_REDRAW, callback),
             id => Utils.laterRemove(id));
         this._layoutTask = beforeRedraw();
-        this._selectionTask = beforeRedraw();
+        // Grid cells keep their previous allocation until Clutter lays out the
+        // stage. Read the new position just before paint, once per reorder.
+        this._selectionTask = new DeferredTask(callback => {
+            const id = global.stage.connect('before-paint', () => {
+                global.stage.disconnect(id);
+                callback();
+            });
+            return id;
+        }, id => global.stage.disconnect(id));
         this._resizeTask = beforeRedraw();
         this._cacheReleaseTask = new DeferredTask(
             callback => GLib.timeout_add(GLib.PRIORITY_LOW, CLOSED_CACHE_DELAY, () => {
@@ -556,9 +557,6 @@ export class AppGridLauncher {
             // rename would otherwise still be showing its entry -- and its
             // stale text -- the next time the launcher opens.
             this._endDrawerCreation();
-            // Every open starts on the quick-access view. Selection used to
-            // persist, which would have meant that picking All Apps once made
-            // it the landing view forever after.
             this._activeDrawerId = null;
             this._renderDrawers();
             this._setEntryText('');
@@ -870,7 +868,9 @@ export class AppGridLauncher {
             return;
 
         this._closeDrawerMenu();
-        const labels = new Map(this._drawers.list().map(({id, name}) => [id, name]));
+        const labels = new Map([[null, __('Home')]]);
+        for (const {id, name} of this._drawers.list())
+            labels.set(id, name);
         labels.set(ALL_APPS, __('All Apps'));
         if (!labels.has(this._activeDrawerId))
             this._activeDrawerId = null;
@@ -935,6 +935,13 @@ export class AppGridLauncher {
             can_focus: true,
             x_expand: true,
         });
+        row.get_child().set({x_expand: true, x_align: Clutter.ActorAlign.FILL});
+        const align = () => {
+            const rtl = row.get_text_direction() === Clutter.TextDirection.RTL;
+            row.get_child().line_alignment = rtl ? Pango.Alignment.RIGHT : Pango.Alignment.LEFT;
+        };
+        row.connect('notify::text-direction', align);
+        align();
         row._drawerId = id;
         // Secondary click is how a drawer is created now, so the row has to be
         // told to report button three at all -- St.Button masks it by default.
@@ -1085,14 +1092,7 @@ export class AppGridLauncher {
         return this._drawers.reorder(dragged._drawerId, beforeId);
     }
 
-    // "All Apps" is a view, not a folder, so nothing can be filed into it. Both
-    // halves of the drop protocol ask, so the row cannot light up as a valid
-    // target and then refuse the drop -- which is what it did while only
-    // acceptDrop knew about the null id.
-    // Only a real drawer can hold an app. `typeof id === 'string'` rejects both
-    // sentinels at once -- null (quick access) and the ALL_APPS Symbol -- which
-    // matters because DrawerStore would otherwise create a folder named after
-    // whatever it was handed.
+    // Only folder IDs are strings. Neither built-in view can receive a drop.
     _canFileApp(id, source) {
         return typeof id === 'string' && !!id && !!source?.app &&
             source instanceof AppDisplay.AppIcon;
@@ -1121,9 +1121,6 @@ export class AppGridLauncher {
      */
     appendDrawerMenuItem(menu, icon) {
         const id = this._activeDrawerId;
-        // Same string test _canFileApp uses: quick access (null) and All Apps
-        // (a Symbol) are views, not folders, so nothing can be removed FROM
-        // them either.
         if (!menu || !icon || typeof id !== 'string' || !id)
             return;
 
@@ -1174,7 +1171,7 @@ export class AppGridLauncher {
     }
 
     _selectDrawer(id) {
-        if (this._activeDrawerId === id)
+        if (this._activeDrawerId === id && !this._entry.get_text())
             return;
 
         this._activeDrawerId = id;
@@ -1380,11 +1377,7 @@ export class AppGridLauncher {
         create.connect('activate', () => this._beginDrawerCreation(row));
         this._drawerMenu.addMenuItem(create);
 
-        // "All Apps" is a view over the whole catalog rather than a folder, so
-        // there is nothing there to delete. The test is on the TYPE, not on
-        // truthiness: All Apps carries a Symbol id, and a Symbol is truthy, so
-        // `if (id)` offered Delete "All Apps" -- which would have handed a
-        // Symbol to DrawerStore.delete() and thrown building the settings path.
+        // Home and All Apps offer creation only.
         const id = row._drawerId;
         if (typeof id === 'string' && id) {
             // Separated from New Drawer so the destructive item is not the
@@ -1539,6 +1532,7 @@ export class AppGridLauncher {
         }
 
         const existing = this._drawers.list().map(drawer => drawer.name);
+        existing.push(__('Home'), __('All Apps'));
         const result = validateDrawerName(entry.get_text(), existing);
         if (!result.ok) {
             // Keep the entry focused so the name can be corrected rather than
@@ -1565,10 +1559,7 @@ export class AppGridLauncher {
     /**
      * Show the hovered result's name as a floating label above it.
      *
-     * One label is shared by the whole grid rather than one per result: the
-     * pool holds up to 144 actors, and a caption under every icon is what made
-     * the names unreadable in the first place. It lives in Main.uiGroup so the
-     * ScrollView cannot clip it.
+     * Keep the shared label in Main.uiGroup so the viewport cannot clip it.
      *
      * @param {LauncherAppIcon} icon the hovered result
      */
@@ -1581,8 +1572,10 @@ export class AppGridLauncher {
         if (this._iconMenuOpen || this._draggingIcon)
             return;
 
+        if (!icon._content.name.clutter_text.get_layout().is_ellipsized())
+            return;
         this._hoverLabelIcon = icon;
-        this._hoverLabel.set_text(icon._app.get_name());
+        this._hoverLabel.set_text(icon._result.name);
         this._hoverLabel.show();
         // Opening a popup menu raises it to the top of uiGroup, so the label,
         // added after the launcher's popup, still ends up underneath it --
@@ -1751,14 +1744,20 @@ export class AppGridLauncher {
 
             const entry = new St.Entry({
                 style_class: 'xdock-app-grid-launcher-entry search-entry',
-                hint_text: __('Search apps'),
-                accessible_name: __('Search applications'),
+                hint_text: __('Search apps, settings and actions'),
+                accessible_name: __('Search apps, settings and actions'),
                 can_focus: true,
                 x_expand: true,
             });
+            entry.set_primary_icon(new St.Icon({icon_name: 'system-search-symbolic'}));
             entry.clutter_text.connect('text-changed', () => {
                 if (!this._suppressEntryChange)
                     this._renderResults(entry.get_text(), {resetSelection: true});
+            });
+            // Shell 51 can consume Return in the text controller before key-press-event.
+            entry.clutter_text.connect('activate', () => {
+                if (this.isOpen && !entry.clutter_text.has_preedit?.())
+                    this._activateButton(this._visibleButtons[this._selectedIndex]);
             });
             entry.clutter_text.connect('key-press-event',
                 (actor, event) => this._onEntryKeyPress(event));
@@ -1770,21 +1769,12 @@ export class AppGridLauncher {
                 style_class: 'xdock-app-grid-launcher-grid',
                 accessible_name: __('Application results'),
                 accessible_role: Atk.Role.GROUPING,
-                // START, not the default FILL. The ScrollView has a fixed
-                // height, so a filling grid was allocated all 680px of it and
-                // row_homogeneous then split that between however few rows
-                // existed: a drawer holding three apps got one 680px-tall row,
-                // and the tiles stretched down the whole popup. Taking natural
-                // height instead keeps a row the height of an icon and leaves
-                // the leftover space empty, which is what makes a tile the same
-                // size no matter how many apps are showing. The grid still
-                // grows past the viewport and scrolls when there are enough
-                // results; it is only the shrinking case that changes.
+                // Natural height keeps a short drawer's tiles the same size as All Apps.
                 y_align: Clutter.ActorAlign.START,
                 layout_manager: new Clutter.GridLayout({
                     orientation: Clutter.Orientation.VERTICAL,
                     column_homogeneous: true,
-                    row_homogeneous: true,
+                    row_homogeneous: false,
                 }),
             });
 
@@ -1878,13 +1868,6 @@ export class AppGridLauncher {
             // Clear a rejected name's styling as soon as it is being corrected.
             drawerNameEntry.clutter_text.connect('text-changed',
                 () => drawerNameEntry.remove_style_class_name('error'));
-            drawerNameEntry.clutter_text.connect('key-press-event', (actor, event) => {
-                if (event.get_key_symbol() === Clutter.KEY_Escape) {
-                    this._endDrawerCreation();
-                    return Clutter.EVENT_STOP;
-                }
-                return Clutter.EVENT_PROPAGATE;
-            });
 
             sidebar.add_child(drawerList);
             sidebar.add_child(drawerNameEntry);
@@ -2009,6 +1992,16 @@ export class AppGridLauncher {
             this._entry = entry;
             this._box = box;
             this._grid = grid;
+            this._results = new LauncherResults(this, {
+                pinned: __('Pinned'),
+                recent: __('Recent'),
+                app: __('App'),
+                action: __('Action'),
+                settings: __('Settings page'),
+                calculator: __('Calculator'),
+                enter: __('Enter'),
+                copy: __('Copy'),
+            });
             this._scrollView = scrollView;
             this._touchPanGesture = touchPanGesture;
             this._statusLabel = statusLabel;
@@ -2019,34 +2012,29 @@ export class AppGridLauncher {
             // here, so the drag keeps following the pointer past its edge.
             this._menuSignalsHandler.add(menu.actor, 'captured-event',
                 (actor, event) => this._onResizeEvent(event));
-            // Shell 51's menu manager reads keys with a capture-phase
-            // controller, which runs before captured-event. This one is added
-            // before the manager's (which it re-adds on every open), so a drag
-            // claims Escape first: it cancels the drag, not the popup.
-            if (Clutter.KeyController && menu.actor.add_action_full) {
-                const resizeKeys = new Clutter.KeyController();
-                resizeKeys.connect('key-press', controller => this._onResizeKey(controller));
-                menu.actor.add_action_full('xdock-launcher-resize-keys',
-                    Clutter.EventPhase.CAPTURE, resizeKeys);
+            // The menu manager closes the popup on Escape before anything
+            // inside sees the key, so it is looked at here first. Shell 51's
+            // manager reads keys with a capture-phase controller, which runs
+            // before captured-event; this one is added before the manager's
+            // (which it re-adds on every open).
+            const keys = Clutter.KeyController && menu.actor.add_action_full
+                ? new Clutter.KeyController() : null;
+            if (keys) {
+                keys.connect('key-press', controller =>
+                    this._onResizeKey(controller) || this._onEscape(controller.get_key()[1]));
+                menu.actor.add_action_full('xdock-launcher-keys',
+                    Clutter.EventPhase.CAPTURE, keys);
             }
 
-            // PopupMenuManager consumes Escape during event capture before a
-            // focused entry/button sees it. Observe it first so the subsequent
-            // close restores focus to the dock source rather than nowhere.
             this._menuSignalsHandler.add(
                 menu.actor,
                 'captured-event',
                 (actor, event) => {
-                    // While a result's context menu is up, Escape belongs to
-                    // that menu: it closes the innermost grab only and the
-                    // launcher stays open, so focus must not be handed back to
-                    // the dock button.
-                    if (event.type() === Clutter.EventType.KEY_PRESS &&
-                        event.get_key_symbol() === Clutter.KEY_Escape &&
-                        !this._iconMenuOpen && !this._drawerMenuOpen &&
-                        !this._powerMenuOpen)
-                        this._restoreFocusOnClose = true;
-                    return Clutter.EVENT_PROPAGATE;
+                    if (event.type() !== Clutter.EventType.KEY_PRESS)
+                        return Clutter.EVENT_PROPAGATE;
+                    if (this._redirectTyping(event))
+                        return Clutter.EVENT_STOP;
+                    return keys ? Clutter.EVENT_PROPAGATE : this._onEscape(event.get_key_symbol());
                 });
             menuManager.addMenu(menu);
             this._menuSignalsHandler.add([
@@ -2075,6 +2063,8 @@ export class AppGridLauncher {
     }
 
     _destroyMenu() {
+        this._results?.destroy();
+        this._results = null;
         this._tryCleanup('launcher prewarm paint', () => this._endPrewarm());
         this._drawerDrop.cancel();
         this._releaseDockMagnify({immediately: true});
@@ -2164,6 +2154,7 @@ export class AppGridLauncher {
             return;
         }
 
+        this._results?.cancel();
         this._drawerDrop.cancel();
         this._releaseDockMagnify();
 
@@ -2250,7 +2241,9 @@ export class AppGridLauncher {
         });
 
         const iconSizeChanged = this._iconSize !== layout.iconSize;
-        this._layoutDirty ||= this._columns !== layout.columns;
+        this._layoutDirty ||= this._columns !== layout.columns || this._textScale !== textScale ||
+            !this._activeDrawerId && !this._entry.get_text() && this._gridHeight !== layout.gridHeight;
+        this._textScale = textScale;
         this._columns = layout.columns;
         this._gridWidth = layout.width;
         this._gridHeight = layout.gridHeight;
@@ -2385,6 +2378,21 @@ export class AppGridLauncher {
         if (symbol === Clutter.KEY_Escape)
             this._cancelResize();
         return Clutter.EVENT_STOP;
+    }
+
+    // Escape belongs to the innermost thing. A context menu closes itself, a
+    // name being typed is dropped, and only then the launcher goes and hands
+    // the focus back to its button.
+    _onEscape(symbol) {
+        if (symbol !== Clutter.KEY_Escape ||
+            this._iconMenuOpen || this._drawerMenuOpen || this._powerMenuOpen)
+            return Clutter.EVENT_PROPAGATE;
+        if (this._drawerNameEntry.contains(global.stage.get_key_focus())) {
+            this._endDrawerCreation();
+            return Clutter.EVENT_STOP;
+        }
+        this._restoreFocusOnClose = true;
+        return Clutter.EVENT_PROPAGATE;
     }
 
     _resizeEdgeAt(x, y) {
@@ -2646,7 +2654,35 @@ export class AppGridLauncher {
         }
     }
 
+    _redirectTyping(event) {
+        const focus = global.stage.get_key_focus();
+        if (!focus || this._entry.contains(focus) || this._drawerNameEntry.contains(focus) ||
+            this._iconMenuOpen || this._drawerMenuOpen || this._powerMenuOpen)
+            return false;
+
+        const modifiers = Clutter.ModifierType;
+        if (event.get_state() & (modifiers.CONTROL_MASK | modifiers.ALT_MASK | modifiers.SUPER_MASK))
+            return false;
+        const code = event.get_key_unicode().codePointAt(0) ?? 0;
+        const symbol = event.get_key_symbol();
+        const compose = symbol === Clutter.KEY_Multi_key ||
+            symbol >= Clutter.KEY_dead_grave && symbol <= Clutter.KEY_dead_currency;
+        if (!compose && (code <= 0x20 || code === 0x7f))
+            return false;
+
+        // Give ClutterText the original event so its input method owns preedit
+        // and commits. Focus alone would only deliver the next keystroke.
+        this._entry.grab_key_focus();
+        if (!this._entry.clutter_text.has_key_focus())
+            return false;
+        event.put();
+        return true;
+    }
+
     _onEntryKeyPress(event) {
+        if (this._entry.clutter_text.has_preedit?.())
+            return Clutter.EVENT_PROPAGATE;
+
         const symbol = event.get_key_symbol();
 
         if (symbol === Clutter.KEY_Escape) {
@@ -2714,8 +2750,7 @@ export class AppGridLauncher {
         else
             return Clutter.EVENT_PROPAGATE;
 
-        const next = moveSelection(this._selectedIndex, this._visibleButtons.length,
-            this._columns, direction, this._rtl);
+        const next = this._results.move(this._selectedIndex, direction);
         if (next < 0) {
             this._entry.grab_key_focus();
             return Clutter.EVENT_STOP;
@@ -2753,7 +2788,7 @@ export class AppGridLauncher {
      * @returns {boolean} whether a row took focus
      */
     _focusDrawerRow() {
-        // Quick access is the state of having selected nothing, so it has no
+        // Home is the state of having selected nothing, so it has no
         // row of its own and the lookup misses. Falling back to the first row
         // is what keeps Left-from-the-grid working on the default view; before
         // this it silently did nothing there.
@@ -2969,6 +3004,8 @@ export class AppGridLauncher {
         if (!this._catalogDirty && !this._favoritesDirty)
             return;
 
+        if (this._results)
+            this._results._home = null;
         const favorites = this._appFavorites.getFavoriteMap();
         if (this._catalogDirty) {
             // A desktop file or policy change can replace or hide an app
@@ -2977,6 +3014,7 @@ export class AppGridLauncher {
             const catalog = this._readCatalog();
             this._clearButtonPool();
             this._catalog = catalog;
+            this._searchQuery = null;
         }
 
         for (const entry of this._catalog)
@@ -3009,13 +3047,14 @@ export class AppGridLauncher {
                     id,
                     app,
                     name,
-                    searchText: normalizeSearchText([
+                    search: indexApp({
                         name,
-                        appInfo.get_display_name?.(),
-                        appInfo.get_description?.(),
-                        appInfo.get_executable?.(),
-                        ...keywords,
-                    ]),
+                        displayName: appInfo.get_display_name?.(),
+                        genericName: appInfo.get_generic_name?.(),
+                        keywords,
+                        description: appInfo.get_description?.(),
+                        executable: appInfo.get_executable?.(),
+                    }),
                 });
             } catch {
                 // Invalid desktop-file encoding or policy data: mirror Shell's
@@ -3035,75 +3074,12 @@ export class AppGridLauncher {
         const previousButton = this._visibleButtons[previousIndex];
         // A new search starts at the top, even when it matches the same IDs.
         // Background changes preserve the user's current app instead.
-        const previousId = resetSelection ? null : previousButton?._app?.get_id();
+        const previousId = resetSelection ? null : previousButton?._result.id;
         const restoreResultFocus = previousButton?.has_key_focus() ?? false;
-        const rtl = this._grid.get_text_direction() === Clutter.TextDirection.RTL;
-        this._layoutDirty ||= this._rtl !== rtl;
-        this._rtl = rtl;
         this._refreshCatalog();
-        // Quick access is the empty-query state of "no drawer selected" only.
-        // Typing has to search everything, or the six apps on screen would be
-        // the only ones findable from the default view.
-        const searching = normalizeSearchText(query).length > 0;
-        const source = !this._activeDrawerId && !searching
-            ? this._quickAccessApps()
-            : this._catalogForActiveDrawer();
-        const {items, total} = filterCatalog(source, query);
-        const nextIds = items.map(entry => entry.id);
-        const visibleIds = this._visibleButtons.map(button => button._app.get_id());
-        const sameResults = nextIds.length === visibleIds.length &&
-            nextIds.every((id, index) => id === visibleIds[index]);
-
-        if (!sameResults || this._layoutDirty) {
-            const gridLayout = this._grid.layout_manager;
-            this._gridFillers.forEach(filler => filler.destroy());
-            this._gridFillers = [];
-
-            if (sameResults && this._visibleButtons.every(button => button.get_parent() === this._grid)) {
-                // A column change keeps the same result actors attached and
-                // preserves focus and cached tile styles.
-                this._visibleButtons.forEach((button, index) => {
-                    const {column, row} = getGridPosition(index, this._columns, rtl);
-                    const cell = gridLayout.get_child_meta(this._grid, button);
-                    if (cell.left_attach !== column)
-                        cell.left_attach = column;
-                    if (cell.top_attach !== row)
-                        cell.top_attach = row;
-                });
-            } else {
-                for (const button of this._visibleButtons) {
-                    if (button.get_parent() === this._grid)
-                        this._grid.remove_child(button);
-                }
-                this._visibleButtons = items.map((entry, index) => {
-                    const button = this._getAppButton(entry);
-                    const {column, row} = getGridPosition(index, this._columns, rtl);
-                    gridLayout.attach(button, column, row, 1, 1);
-                    button.remove_style_class_name('selected');
-                    return button;
-                });
-                this._styledSelectionIndex = -1;
-                this._trimButtonPool(new Set(nextIds));
-            }
-            // Finish the last row with empty cells. Without them the
-            // homogeneous grid has only as many columns as there are results,
-            // so a drawer holding one app was given a single row-wide column
-            // and its tile -- selection highlight and all -- stretched across
-            // the whole popup. See trailingCellCount().
-            const fillerCount = trailingCellCount(items.length, this._columns);
-            for (let index = items.length; index < items.length + fillerCount; index++) {
-                const filler = new Clutter.Actor({x_expand: true});
-                const {column, row} = getGridPosition(index, this._columns, rtl);
-                gridLayout.attach(filler, column, row, 1, 1);
-                this._gridFillers.push(filler);
-            }
-            // A tile may have moved to a different cell or left the viewport.
-            this._hideHoverLabel({animate: false});
-            this._layoutDirty = false;
-        }
-
+        const total = this._results.render(query, resetSelection);
         const preservedIndex = previousId
-            ? this._visibleButtons.findIndex(button => button._app.get_id() === previousId)
+            ? this._visibleButtons.findIndex(button => button._result.id === previousId)
             : -1;
         if (preservedIndex >= 0)
             this._selectedIndex = preservedIndex;
@@ -3119,7 +3095,6 @@ export class AppGridLauncher {
                 this._entry.grab_key_focus();
         }
         if (preservedIndex >= 0 && preservedIndex !== previousIndex) {
-            // Reattached buttons still have their old allocation until layout.
             const selected = this._visibleButtons[preservedIndex];
             this._selectionTask.schedule(() => {
                 if (this.isOpen && selected === this._visibleButtons[this._selectedIndex])
@@ -3129,60 +3104,39 @@ export class AppGridLauncher {
         this._updateStatus(total);
     }
 
-    // Membership is read fresh rather than cached: the store is shared with
-    // the Shell's app grid, so a folder can change under an open popup.
-    /**
-     * The default view: a short row of the apps actually reached for most.
-     *
-     * Ranked by Shell's own AppUsage rather than by favourites, which are
-     * already one click away on the dock, and resolved THROUGH the catalog so
-     * that parental controls and should_show() filtering are applied -- the
-     * usage list knows nothing about either. Usage order is preserved, so this
-     * deliberately does not follow the catalog's favourites-then-name sort.
-     *
-     * Falls back to the head of the catalog when there is no usage history
-     * yet, which is what a fresh account looks like; an empty launcher would
-     * read as broken.
-     *
-     * @returns {object[]} catalog entries for the quick-access row
-     */
-    _quickAccessApps() {
-        const byId = new Map(this._catalog.map(entry => [entry.id, entry]));
-        const picked = [];
-
-        try {
-            for (const app of Shell.AppUsage.get_default().get_most_used()) {
-                const entry = byId.get(app.get_id());
-                if (!entry)
-                    continue;
-                picked.push(entry);
-                if (picked.length === QUICK_ACCESS_COUNT)
-                    break;
-            }
-        } catch (error) {
-            logError(error, 'Unable to read application usage');
+    _resultsForQuery(query) {
+        const members = this._activeDrawerMembers();
+        if (!normalizeSearchText(query)) {
+            this._searchQuery = null;
+            let items = this._catalog;
+            if (members)
+                items = this._catalog.filter(entry => members.has(entry.id));
+            return {items, total: items.length};
         }
 
-        // Top up from the catalog. AppUsage is usage state, not an app list, so
-        // it can return anything from nothing on a fresh account to a handful
-        // on a lightly used one. The catalog head is favourites-first, making
-        // it a useful fallback while preserving the usage-ranked entries first.
-        return fillQuickAccess(this._catalog, picked, QUICK_ACCESS_COUNT);
+        // Layout and favorites can change without an edit to the query.
+        if (this._searchQuery !== query) {
+            this._searchGroups = GioUnix.DesktopAppInfo.search(query);
+            this._searchQuery = query;
+        }
+        const usage = Shell.AppUsage.get_default();
+        return filterCatalog(this._catalog, query, undefined, {
+            groups: this._searchGroups,
+            members,
+            compareUsage: (a, b) => usage.compare(a, b),
+        });
     }
 
-    _catalogForActiveDrawer() {
+    _activeDrawerMembers() {
         if (!this._activeDrawerId || this._activeDrawerId === ALL_APPS)
-            return this._catalog;
+            return null;
 
-        let members;
         try {
-            members = new Set(this._drawers.appIds(this._activeDrawerId));
+            return new Set(this._drawers.appIds(this._activeDrawerId));
         } catch (error) {
             logError(error, `Unable to read drawer ${this._activeDrawerId}`);
-            return this._catalog;
+            return null;
         }
-
-        return this._catalog.filter(entry => members.has(entry.id));
     }
 
     _queueDrawerRefresh() {
@@ -3239,8 +3193,6 @@ export class AppGridLauncher {
         if (!button) {
             button = this._createAppButton(entry);
             this._buttonsById.set(entry.id, button);
-        } else {
-            button._app = entry.app;
         }
 
         button._launcherLastUsed = ++this._buttonUseSerial;
@@ -3308,6 +3260,7 @@ export class AppGridLauncher {
     }
 
     _focusResult(index) {
+        this._results.moved = true;
         this._selectedIndex = Math.min(Math.max(index, 0), this._visibleButtons.length - 1);
         this._updateSelection();
         this._visibleButtons[this._selectedIndex]?.grab_key_focus();
@@ -3321,10 +3274,8 @@ export class AppGridLauncher {
         if (this._styledSelectionIndex === this._selectedIndex)
             return;
 
-        this._visibleButtons[this._styledSelectionIndex]
-            ?.remove_style_class_name('selected');
-        this._visibleButtons[this._selectedIndex]
-            ?.add_style_class_name('selected');
+        selectResult(this._visibleButtons[this._styledSelectionIndex], false);
+        selectResult(this._visibleButtons[this._selectedIndex], true);
         this._styledSelectionIndex = this._selectedIndex;
     }
 
@@ -3345,7 +3296,7 @@ export class AppGridLauncher {
     }
 
     _activateButton(button) {
-        if (!button?._app)
+        if (!button)
             return;
 
         // Route keyboard activation through the icon so it takes the same path
@@ -3354,10 +3305,9 @@ export class AppGridLauncher {
     }
 
     _createAppButton(entry) {
-        const button = new LauncherAppIcon(entry.app, this);
-        if (this._badgeCounts)
+        const button = entry.app ? new LauncherAppIcon(entry.app, this) : createResultButton(this);
+        if (entry.app && this._badgeCounts)
             new NotificationBadge(button, this._badgeCounts, () => this._isBadgeOnScreen(button));
-        button.setIconSize(this._iconSize);
         button.accessible_name = entry.name;
         button.x_expand = true;
         // Deliberately NOT y_expand. Clutter.GridLayout hands leftover vertical
@@ -3370,6 +3320,7 @@ export class AppGridLauncher {
         button.connect('key-focus-in', () => {
             const index = this._visibleButtons.indexOf(button);
             if (index >= 0) {
+                this._results.moved = true;
                 this._selectedIndex = index;
                 this._updateSelection();
                 this._ensureSelectionVisible();
@@ -3381,15 +3332,24 @@ export class AppGridLauncher {
             if (!button.hover)
                 this._hideHoverLabel({source: button});
         });
-        button.connect('notify::hover', () => {
+        // Replacing a tile under a stationary pointer changes hover too.
+        // Only motion should take selection back from the keyboard.
+        button.connect('motion-event', () => {
             const index = this._visibleButtons.indexOf(button);
-            if (button.hover && index >= 0) {
+            if (index < 0)
+                return Clutter.EVENT_PROPAGATE;
+            this._results.moved = true;
+            if (index !== this._selectedIndex) {
                 this._selectedIndex = index;
                 this._updateSelection();
-                this._showHoverLabel(button);
-            } else if (!button.hover && !button.has_key_focus()) {
-                this._hideHoverLabel({source: button});
             }
+            return Clutter.EVENT_PROPAGATE;
+        });
+        button.connect('notify::hover', () => {
+            if (button.hover)
+                this._showHoverLabel(button);
+            else if (!button.has_key_focus())
+                this._hideHoverLabel({source: button});
         });
 
         return button;

@@ -98,7 +98,14 @@ export async function run() {
 
         await click(Clutter.BUTTON_SECONDARY, middle(launcher._visibleButtons[2]));
         check(launcher._iconMenuOpen && shownAppMenus() === 1, 'a later result menu must open');
-        await click(Clutter.BUTTON_PRIMARY, middle(launcher._visibleButtons[20]));
+        // The menu can cover the centre of a full-width row. Click a visible
+        // part of another result and verify the actual pick before dismissing.
+        const other = launcher._visibleButtons[4];
+        const [left, top] = other.get_transformed_position();
+        const point = [left + 18, top + other.height / 2];
+        const picked = global.stage.get_actor_at_pos(Clutter.PickMode.ALL, ...point);
+        check(picked === other || other.contains(picked), 'another result must be exposed');
+        await click(Clutter.BUTTON_PRIMARY, point);
         check(!launcher._iconMenuOpen && shownAppMenus() === 0 && Main.modalCount === launcherGrabs,
             `a click in the grid must close a later result menu: ${shownAppMenus()} menus`);
         check(launcher.isOpen, 'dismissing a result menu must not activate the result under it');

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Camera
+GenericName=Photo Booth
+Keywords=video;capture;
+Comment=Take pictures
+Exec=/usr/bin/true camera
+Icon=applications-utilities-symbolic

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Steam
+GenericName=Game Store
+Keywords=games;library;
+Comment=Play games
+Exec=/usr/bin/true steam
+Icon=applications-utilities-symbolic

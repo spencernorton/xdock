@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Brave
+GenericName=Web Browser
+Keywords=internet;private;
+Comment=Browse the web
+Exec=/usr/bin/true brave
+Icon=applications-utilities-symbolic

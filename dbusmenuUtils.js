@@ -142,38 +142,43 @@ export function makePopupMenuItem(dbusmenuItem, deep) {
 
     const updateOrnament = () => {
         const toggleType = dbusmenuItem.property_get(DBusMenu.MENUITEM_PROP_TOGGLE_TYPE);
-        switch (toggleType) {
-        case DBusMenu.MENUITEM_TOGGLE_CHECK:
+        const isCheck = toggleType === DBusMenu.MENUITEM_TOGGLE_CHECK;
+        const isRadio = toggleType === DBusMenu.MENUITEM_TOGGLE_RADIO;
+        if (isCheck)
             item.actor.accessible_role = Atk.Role.CHECK_MENU_ITEM;
-            break;
-        case DBusMenu.MENUITEM_TOGGLE_RADIO:
+        else if (isRadio)
             item.actor.accessible_role = Atk.Role.RADIO_MENU_ITEM;
-            break;
-        default:
+        else
             item.actor.accessible_role = Atk.Role.MENU_ITEM;
+
+        if (!isCheck && !isRadio) {
+            item.actor.remove_accessible_state(Atk.StateType.INDETERMINATE);
+            item.actor.remove_style_pseudo_class('checked');
+            item.setOrnament(PopupMenu.Ornament.HIDDEN);
+            return;
         }
-        let ornament = PopupMenu.Ornament.NONE;
+
         const state = dbusmenuItem.property_get_int(DBusMenu.MENUITEM_PROP_TOGGLE_STATE);
         if (state === DBusMenu.MENUITEM_TOGGLE_STATE_UNKNOWN) {
-            // PopupMenu doesn't natively support an "unknown" ornament, but we
-            // can hack one in:
-            item.setOrnament(ornament);
+            item.setOrnament(PopupMenu.Ornament.NONE);
             item.actor.add_accessible_state(Atk.StateType.INDETERMINATE);
-            item._ornamentLabel.text = '\u2501';
             item.actor.remove_style_pseudo_class('checked');
+            if (item._ornamentIcon)
+                item._ornamentIcon.icon_name = 'checkbox-mixed-symbolic';
         } else {
             item.actor.remove_accessible_state(Atk.StateType.INDETERMINATE);
+            let ornament = isRadio ? PopupMenu.Ornament.NO_DOT : PopupMenu.Ornament.NONE;
             if (state === DBusMenu.MENUITEM_TOGGLE_STATE_CHECKED) {
-                if (toggleType === DBusMenu.MENUITEM_TOGGLE_CHECK)
-                    ornament = PopupMenu.Ornament.CHECK;
-                else if (toggleType === DBusMenu.MENUITEM_TOGGLE_RADIO)
-                    ornament = PopupMenu.Ornament.DOT;
-
+                ornament = isCheck ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.DOT;
                 item.actor.add_style_pseudo_class('checked');
             } else {
                 item.actor.remove_style_pseudo_class('checked');
             }
             item.setOrnament(ornament);
+            // setOrnament returns early when staying on NONE (e.g. leaving an
+            // indeterminate check item for unchecked), so clear the mixed icon.
+            if (ornament === PopupMenu.Ornament.NONE && item._ornamentIcon)
+                item._ornamentIcon.icon_name = '';
         }
     };
 

@@ -15,8 +15,14 @@ globalThis.launcherTestLoop = {
     },
     source_remove: id => assert.ok(callbacks.delete(id), 'source must still be owned'),
 };
+globalThis.launcherSearches = [];
 const gi = dataUrl(`
-export const AccountsService = {}, Atk = {}, Gio = {}, Meta = {}, Shell = {};
+export const AccountsService = {}, Atk = {}, Gio = {}, Meta = {}, Pango = {};
+export const Shell = {AppUsage: {get_default: () => ({compare: () => 0})}};
+export const GioUnix = {DesktopAppInfo: {search(query) {
+    globalThis.launcherSearches.push(query);
+    return [['visible', 'hidden']];
+}}};
 export const St = {Settings: {get: () => ({enable_animations: globalThis.launcherAnimationsEnabled ?? true})}};
 export const GObject = {registerClass: klass => klass};
 export const GLib = {...globalThis.launcherTestLoop, PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false};
@@ -58,6 +64,8 @@ for (const [path, replacement] of [
     ['./imports.js', empty],
     ['./dependencies/shell/extensions/extension.js', empty],
     ['./popupMenuUtils.js', dataUrl('export const close = menu => { menu.isOpen = false; };')],
+    ['./launcherResults.js', dataUrl('export const LauncherResults = class {}, createResultButton = () => {}, selectResult = () => {};')],
+    ['./launcherSearch.js', new URL('../launcherSearch.js', import.meta.url).href],
     ['./appLauncherModel.js', new URL('../appLauncherModel.js', import.meta.url).href],
     ['./notificationBadge.js', dataUrl('export const NotificationBadge = class {};')],
 ])
@@ -312,7 +320,8 @@ test('tooltip position uses the new caption size rather than old allocation', ()
         set_position(x, y) { this.position = [x, y]; },
     };
     const icon = {
-        mapped: true, _app: {get_name: () => 'A longer application name'},
+        mapped: true, _result: {name: 'A longer application name'},
+        _content: {name: {clutter_text: {get_layout: () => ({is_ellipsized: () => true})}}},
         get_transformed_position: () => [300, 200],
         get_transformed_size: () => [48, 48],
     };
@@ -359,4 +368,12 @@ test('favorite changes reuse a large catalog but cannot mask a pending permissio
     assert.equal(reads, 1);
     assert.equal(clears, 1);
     assert.equal(instance._catalog.includes(original), false);
+});
+
+test('redrawing the same query reuses the desktop search and respects the catalog', () => {
+    const instance = launcher();
+    instance._catalog = [{id: 'visible', name: 'Terminal'}];
+    for (const text of ['t', 't', 'te', 'te'])
+        assert.deepEqual(instance._resultsForQuery(text).items, instance._catalog);
+    assert.deepEqual(globalThis.launcherSearches, ['t', 'te']);
 });

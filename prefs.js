@@ -15,6 +15,15 @@ import {
     gettext as __,
 } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
+import {
+    HideMode,
+    applyHideMode,
+    applyMonitorSelection,
+    buildMonitorEntries,
+    readHideMode,
+    resolveMonitorSelection,
+} from './prefs-mappings.js';
+
 const SCALE_UPDATE_TIMEOUT = 500;
 const DEFAULT_ICONS_SIZES = [128, 96, 64, 48, 32, 24, 16];
 
@@ -214,6 +223,10 @@ export default class DockPreferences extends ExtensionPreferences {
         window.add(this._buildAboutPage());
     }
 
+    _createBatchSettings() {
+        return new Gio.Settings({settings_schema: this._settings.settings_schema});
+    }
+
     _onWindowClosed() {
         if (this._dockSizeTimeoutId)
             GLib.source_remove(this._dockSizeTimeoutId);
@@ -366,47 +379,28 @@ export default class DockPreferences extends ExtensionPreferences {
         const monitorRow = new Adw.ComboRow({title: __('Show the dock on')});
         this._addRow(displayGroup, monitorRow);
 
-        let monitors = [];
+        let monitorEntries = [];
         let updatingMonitorRow = false;
         const updateMonitorRow = () => {
             const preferredMonitor = this._settings.get_int('preferred-monitor');
             const preferredMonitorByConnector =
                 this._settings.get_string('preferred-monitor-by-connector');
-            const labels = [];
-            let primaryIndex = -1;
-            let activeIndex = -1;
 
-            monitors = [];
-            for (const monitor of this._monitorsConfig.monitors) {
-                if (!monitor.active && monitor.index !== preferredMonitor)
-                    continue;
-
-                if (monitor.isPrimary) {
-                    labels.push(
-                        /* Translators: This will be followed by Display Name - Connector. */
-                        `${__('Primary monitor: ') + monitor.displayName} - ${monitor.connector}`);
-                    primaryIndex = monitors.length;
-                } else {
-                    labels.push(
-                        /* Translators: Followed by monitor index, Display Name - Connector. */
-                        `${__('Secondary monitor ') + (monitor.index + 1)} - ${
-                            monitor.displayName} - ${monitor.connector}`);
-                }
-
-                monitors.push(monitor);
-
-                if (monitor.index === preferredMonitor ||
-                    (preferredMonitor === -2 && preferredMonitorByConnector === monitor.connector))
-                    activeIndex = monitors.length - 1;
-            }
-
-            if (activeIndex < 0 && primaryIndex >= 0)
-                activeIndex = primaryIndex;
+            monitorEntries = buildMonitorEntries(this._monitorsConfig.monitors);
+            const labels = monitorEntries.map(entry => {
+                if (entry.isPrimaryEntry)
+                    return __('Primary Display');
+                const {monitor} = entry;
+                return `${monitor.displayName} - ${monitor.connector}`;
+            });
+            const activeIndex = resolveMonitorSelection(monitorEntries, {
+                preferredMonitor,
+                preferredMonitorByConnector,
+            });
 
             updatingMonitorRow = true;
             monitorRow.model = Gtk.StringList.new(labels);
-            if (activeIndex >= 0)
-                monitorRow.selected = activeIndex;
+            monitorRow.selected = activeIndex;
             updatingMonitorRow = false;
         };
         updateMonitorRow();
@@ -415,15 +409,11 @@ export default class DockPreferences extends ExtensionPreferences {
         this._settings.connect('changed::preferred-monitor-by-connector', () => updateMonitorRow());
 
         monitorRow.connect('notify::selected', () => {
-            if (updatingMonitorRow || !monitors.length)
+            if (updatingMonitorRow || monitorRow.selected === Gtk.INVALID_LIST_POSITION)
                 return;
 
-            const preferredMonitor = monitors[monitorRow.selected]?.connector;
-            if (!preferredMonitor)
-                return;
-
-            this._settings.set_string('preferred-monitor-by-connector', preferredMonitor);
-            this._settings.set_int('preferred-monitor', -2);
+            applyMonitorSelection(monitorEntries, monitorRow.selected,
+                this._settings, () => this._createBatchSettings());
         });
 
         this._settings.bind('multi-monitor', monitorRow, 'sensitive',
@@ -450,26 +440,21 @@ export default class DockPreferences extends ExtensionPreferences {
         const autohideGroup = new Adw.PreferencesGroup({title: __('Autohide')});
         page.add(autohideGroup);
 
-        this._switchRow(autohideGroup, {
-            title: __('Intelligent autohide'),
-            subtitle: __('Hide the dock when it obstructs a window of the current application. ' +
-                'More refined settings are available.'),
-            key: 'dock-fixed',
-            flags: Gio.SettingsBindFlags.INVERT_BOOLEAN,
+        const hideRow = new Adw.ComboRow({
+            title: __('Hide automatically'),
+            model: Gtk.StringList.new([
+                __('Never'),
+                __('When a Window Overlaps'),
+                __('Always'),
+            ]),
         });
+        this._addRow(autohideGroup, hideRow);
 
         const autohideAdvancedExpander = new Adw.ExpanderRow({
             title: __('Intelligent autohide customization'),
         });
-        this._settings.bind('dock-fixed', autohideAdvancedExpander, 'sensitive',
-            Gio.SettingsBindFlags.INVERT_BOOLEAN);
         this._addRow(autohideGroup, autohideAdvancedExpander);
 
-        this._switchRow(autohideAdvancedExpander, {
-            title: __('Autohide'),
-            subtitle: __('Show the dock by mouse hover on the screen edge.'),
-            key: 'autohide',
-        });
         const fullscreenRow = this._switchRow(autohideAdvancedExpander, {
             title: __('Enable in fullscreen mode'),
             key: 'autohide-in-fullscreen',
@@ -482,15 +467,7 @@ export default class DockPreferences extends ExtensionPreferences {
             title: __('Show dock for urgent notifications'),
             key: 'show-dock-urgent-notify',
         });
-        this._settings.bind('autohide', fullscreenRow, 'sensitive', Gio.SettingsBindFlags.GET);
-        this._settings.bind('autohide', requirePressureRow, 'sensitive', Gio.SettingsBindFlags.GET);
-        this._settings.bind('autohide', urgentNotifyRow, 'sensitive', Gio.SettingsBindFlags.GET);
 
-        this._switchRow(autohideAdvancedExpander, {
-            title: __('Dodge windows'),
-            subtitle: __('Show the dock when it doesn\'t obstruct application windows.'),
-            key: 'intellihide',
-        });
         const intellihideModeRow = this._comboRow(autohideAdvancedExpander, {
             title: __('Windows to consider'),
             key: 'intellihide-mode',
@@ -501,7 +478,35 @@ export default class DockPreferences extends ExtensionPreferences {
                 __('Always on top'),
             ],
         });
-        this._settings.bind('intellihide', intellihideModeRow, 'sensitive', Gio.SettingsBindFlags.GET);
+
+        let updatingHideRow = false;
+        const syncHideRow = () => {
+            const mode = readHideMode({
+                dockFixed: this._settings.get_boolean('dock-fixed'),
+                autohide: this._settings.get_boolean('autohide'),
+                intellihide: this._settings.get_boolean('intellihide'),
+            });
+            updatingHideRow = true;
+            hideRow.selected = mode;
+            updatingHideRow = false;
+
+            const hides = mode !== HideMode.NEVER;
+            autohideAdvancedExpander.sensitive = hides;
+            fullscreenRow.sensitive = hides;
+            requirePressureRow.sensitive = hides;
+            urgentNotifyRow.sensitive = hides;
+            intellihideModeRow.sensitive = mode === HideMode.OVERLAP;
+        };
+        syncHideRow();
+        for (const key of ['dock-fixed', 'autohide', 'intellihide'])
+            this._settings.connect(`changed::${key}`, syncHideRow);
+
+        hideRow.connect('notify::selected', () => {
+            if (updatingHideRow || hideRow.selected === Gtk.INVALID_LIST_POSITION)
+                return;
+
+            applyHideMode(hideRow.selected, () => this._createBatchSettings());
+        });
 
         this._spinRow(autohideAdvancedExpander, {
             title: __('Animation duration (s)'),

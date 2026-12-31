@@ -531,8 +531,15 @@ export class PropertyInjectionsHandler extends BasicHandler {
         const originalPropertyDescriptor = Object.getOwnPropertyDescriptor(prototype, name) ??
             Object.getOwnPropertyDescriptor(instance, name);
 
+        const keptDescriptor = {...originalPropertyDescriptor};
+        if ('get' in injectedPropertyDescriptor) {
+            // A property has either a value or a getter.
+            delete keptDescriptor.value;
+            delete keptDescriptor.writable;
+        }
+
         Object.defineProperty(instance, name, {
-            ...originalPropertyDescriptor,
+            ...keptDescriptor,
             ...injectedPropertyDescriptor,
             ...{configurable: true},
         });

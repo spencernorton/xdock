@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+GenericName=Calculator
+Keywords=math;arithmetic;
+Comment=Perform calculations
+Exec=/usr/bin/true calculator
+Icon=applications-utilities-symbolic

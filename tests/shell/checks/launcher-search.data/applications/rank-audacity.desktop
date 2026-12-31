@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Audacity
+GenericName=Audio Editor
+Keywords=sound;record;
+Comment=Record and edit audio
+Exec=/usr/bin/true audacity
+Icon=applications-utilities-symbolic

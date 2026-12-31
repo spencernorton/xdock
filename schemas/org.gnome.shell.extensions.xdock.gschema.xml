@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist gettext-domain="xdock">
+  <enum id='org.gnome.shell.extensions.xdock.ubuntuDock'>
+    <value value='0' nick='unseen'/>
+    <value value='1' nick='replaced'/>
+    <value value='2' nick='kept'/>
+  </enum>
   <enum id='org.gnome.shell.extensions.xdock.clickAction'>
     <value value='0' nick='skip'/>
     <value value='1' nick='minimize'/>
@@ -59,6 +64,11 @@
     <value value='9' nick='DOT'/>
   </enum>
   <schema path="/org/gnome/shell/extensions/xdock/" id="org.gnome.shell.extensions.xdock">
+    <key name="ubuntu-dock" enum="org.gnome.shell.extensions.xdock.ubuntuDock">
+      <default>'unseen'</default>
+      <summary>What became of Ubuntu's own dock</summary>
+      <description>XDock switches Ubuntu's dock off once, when it first starts beside it, and on again when XDock is switched off. Not an option.</description>
+    </key>
     <key name="dock-position" enum="org.gnome.shell.extensions.xdock.position">
       <default>'BOTTOM'</default>
       <summary>Dock position</summary>

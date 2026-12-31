@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=A very long caption that needs more than two lines
+Icon=document-new
+Exec=/usr/bin/true

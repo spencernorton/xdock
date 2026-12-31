@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Mail
+GenericName=Email Client
+Keywords=messages;inbox;
+Comment=Read and send email
+Exec=/usr/bin/true mail
+Icon=applications-utilities-symbolic
