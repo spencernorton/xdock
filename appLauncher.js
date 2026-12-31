@@ -566,8 +566,7 @@ export class AppGridLauncher {
             return true;
         } catch (error) {
             this._destroyMenu();
-            logError(error, 'Unable to open the XDock application launcher');
-            return false;
+            throw error;
         }
     }
 
@@ -578,11 +577,12 @@ export class AppGridLauncher {
      * which would leave its icon textures and GPU state for the first open.
      *
      * @param {Function} getSourceButton returns the show-apps button to open from
+     * @param {Function} attempt runs the build and deals with its failure
      */
-    schedulePrewarm(getSourceButton) {
-        this._prewarmTask.schedule(() => {
+    schedulePrewarm(getSourceButton, attempt) {
+        this._prewarmTask.schedule(() => attempt(() => {
             if (Main.layoutManager._startingUp) {
-                this.schedulePrewarm(getSourceButton);
+                this.schedulePrewarm(getSourceButton, attempt);
                 return;
             }
             const sourceButton = getSourceButton();
@@ -601,8 +601,7 @@ export class AppGridLauncher {
                 this._renderResults('');
             } catch (error) {
                 this._destroyMenu();
-                logError(error, 'Unable to prepare the XDock application launcher');
-                return;
+                throw error;
             }
 
             const {actor} = this._menu;
@@ -611,7 +610,7 @@ export class AppGridLauncher {
             actor.opacity = 1;
             actor.show();
             this._prewarmPaintTask.schedule(() => this._endPrewarm());
-        });
+        }));
     }
 
     _endPrewarm() {
@@ -650,8 +649,8 @@ export class AppGridLauncher {
         }
 
         if (!this.isOpen) {
-            if (restoreFocus && this._sourceButton?.mapped)
-                this._sourceButton.grab_key_focus();
+            if (restoreFocus)
+                this._focusSource();
             return;
         }
 
@@ -1275,7 +1274,7 @@ export class AppGridLauncher {
             this._powerMenu.connect('open-state-changed', (menu, isOpen) => {
                 this._powerMenuOpen = isOpen;
             });
-            Utils.addActor(Main.uiGroup, this._powerMenu.actor);
+            Main.uiGroup.add_child(this._powerMenu.actor);
             this._powerMenu.actor.hide();
             this._powerMenuManager.addMenu(this._powerMenu);
         }
@@ -1364,7 +1363,7 @@ export class AppGridLauncher {
             this._drawerMenu.connect('open-state-changed', (menu, isOpen) => {
                 this._drawerMenuOpen = isOpen;
             });
-            Utils.addActor(Main.uiGroup, this._drawerMenu.actor);
+            Main.uiGroup.add_child(this._drawerMenu.actor);
             this._drawerMenu.actor.hide();
             this._drawerMenuManager.addMenu(this._drawerMenu);
         }
@@ -1964,7 +1963,7 @@ export class AppGridLauncher {
             menu.box.add_child(new WholeSurfaceRedraw({source: root}));
 
             menuManager = new PopupMenu.PopupMenuManager(sourceButton);
-            Utils.addActor(Main.uiGroup, menu.actor);
+            Main.uiGroup.add_child(menu.actor);
             menu.actor.hide();
 
             // Shared hover label. In uiGroup, not the menu, so the ScrollView
@@ -1975,7 +1974,7 @@ export class AppGridLauncher {
             });
             hoverLabel.hide();
             Utils.deferActorDestroy(hoverLabel);
-            Utils.addActor(Main.uiGroup, hoverLabel);
+            Main.uiGroup.add_child(hoverLabel);
 
             // Commit only the complete actor graph. A failure above leaves all
             // state local and the catch block destroys the partial menu tree.
@@ -2164,9 +2163,15 @@ export class AppGridLauncher {
         // Closing abandons a drag; the next open lays out the saved size.
         this._cancelResize({apply: false});
         this._setResizeCursor(null);
-        if (this._restoreFocusOnClose && this._sourceButton?.mapped)
-            this._sourceButton.grab_key_focus();
+        if (this._restoreFocusOnClose)
+            this._focusSource();
         this._restoreFocusOnClose = false;
+    }
+
+    // Opened by its key, the launcher may have no button to go back to.
+    _focusSource() {
+        if (this._sourceButton?.mapped && this._sourceButton.can_focus)
+            this._sourceButton.grab_key_focus();
     }
 
     _scheduleClosedCacheRelease() {
@@ -2573,6 +2578,8 @@ export class AppGridLauncher {
             this._magnifyDashDestroyId = 0;
         });
         dash.holdMagnify(this);
+        // Opened from the keyboard, nothing else brings a hidden dock in.
+        dash.holdVisible(this);
     }
 
     _releaseDockMagnify({immediately = false} = {}) {
@@ -2582,6 +2589,7 @@ export class AppGridLauncher {
         this._magnifyDash = null;
         dash.disconnect(this._magnifyDashDestroyId);
         this._magnifyDashDestroyId = 0;
+        dash.releaseVisible(this);
         dash.releaseMagnify(this, immediately ? [] : [this._menu?.actor]);
     }
 

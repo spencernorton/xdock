@@ -62,8 +62,9 @@ const FakeMount = GObject.registerClass({
         return false;
     }
 
-    unmount_with_operation(_flags, _op, _cancellable, callback) {
+    unmount_with_operation(flags, _op, _cancellable, callback) {
         this.unmountCalls++;
+        this.unmountFlags = flags;
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
             this._onUnmount?.();
             callback?.(this, null);
@@ -217,9 +218,7 @@ export async function run(t) {
         trashIcon._menu.close();
         await t.until(() => !trashIcon._menu.isOpen, 'empty Trash menu to close');
 
-        // Trash goes when hidden and returns when enabled again.
-        await t.until(() => !trashIcon._menu.actor.visible, 'Trash menu actor hidden');
-        await t.wait(200);
+        // Remove the icon while Shell still has its menu in the layout.
         t.settings.set_boolean('show-trash', false);
         await t.until(() => !findTrash(), 'Trash icon to go when show-trash is false');
         t.settings.set_boolean('show-trash', true);
@@ -265,6 +264,8 @@ export async function run(t) {
 
         await t.until(() => fakeMount.unmountCalls === 1,
             'stand-in unmount to be called');
+        // FORCE is a lazy unmount: the disk leaves the file tree while a program still writes to it.
+        t.equal(fakeMount.unmountFlags, Gio.MountUnmountFlags.NONE, 'unmounting never forces');
         await t.until(() => !findVolume(),
             'unmounted volume icon to leave the dock');
     } finally {

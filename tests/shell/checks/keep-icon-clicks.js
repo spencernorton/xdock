@@ -34,9 +34,8 @@ export async function run(t) {
         await t.until(() => t.dock?.getDockState() === 2, 'fixed dock shown');
 
         t.equal(t.settings.get_string('click-action'), 'cycle-windows', 'default click-action');
-        t.equal(t.settings.get_string('shift-click-action'), 'minimize', 'default shift-click-action');
         t.equal(t.settings.get_string('middle-click-action'), 'launch', 'default middle-click-action');
-        t.equal(t.settings.get_string('scroll-action'), 'do-nothing', 'default scroll-action');
+        t.equal(t.settings.get_string('scroll-action'), 'change-volume', 'default scroll-action');
 
         const iconA = await t.until(() => t.icon(APP_A_ID), 'pinned app A icon');
         appA = iconA.app;
@@ -79,7 +78,7 @@ export async function run(t) {
         await t.until(() => global.display.focus_window === firstFocused,
             'third click to cycle back to the first window');
 
-        // 4. Wheel over the icon follows default scroll-action (do-nothing).
+        // 4. Wheel over an icon with no sound stream follows default scroll-action (change-volume).
         const wsBefore = global.workspace_manager.get_active_workspace_index();
         const focusedBeforeScroll = global.display.focus_window;
         await t.move(...t.middle(iconA));

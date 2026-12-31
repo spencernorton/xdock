@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Lists the dock's own shortcuts in Settings, under Keyboard, View and Customize Shortcuts. -->
+<KeyListEntries schema="org.gnome.shell.extensions.xdock"
+                group="system"
+                name="Dock"
+                package="xdock">
+
+	<KeyListEntry name="launcher-shortcut"
+	              description="Open the launcher" />
+
+</KeyListEntries>

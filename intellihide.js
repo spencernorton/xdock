@@ -67,6 +67,10 @@ export class Intellihide {
         this.disable();
     }
 
+    set monitorIndex(monitorIndex) {
+        this._monitorIndex = monitorIndex;
+    }
+
     enable() {
         if (this._isEnabled)
             return;

@@ -1,10 +1,8 @@
 export * as AppIconIndicators from './appIconIndicators.js';
 export * as AppIcons from './appIcons.js';
-export * as AppIconsDecorator from './appIconsDecorator.js';
 export * as AppDrawers from './appDrawers.js';
 export * as AppLauncher from './appLauncher.js';
 export * as AppLauncherModel from './appLauncherModel.js';
-export * as AppSpread from './appSpread.js';
 export * as DockDash from './dash.js';
 export * as DBusMenuUtils from './dbusmenuUtils.js';
 export * as DesktopIconsIntegration from './desktopIconsIntegration.js';

@@ -19,6 +19,21 @@ const check = (condition, message) => {
         throw new Error(message);
 };
 
+// The captured resting row and the scale of each of its icons.
+function magnifyRest(dash) {
+    const layout = dash._currentLayout;
+    if (!dash._restOriginValid || !layout)
+        return null;
+    const icons = dash._store.slots.map((slot, i) => ({slot, item: layout.items[i]}))
+        .filter(({slot, item}) => slot.kind !== 'separator' && slot.meta?.actor && item);
+    return {
+        items: icons.map(({slot}) => slot.meta.actor),
+        scales: icons.map(({item}) => item.scale),
+        total: layout.restTotal,
+        axisStart: dash._liveRestOrigin(layout),
+    };
+}
+
 async function checkRenderedRow(dash, settings, icons, move, center) {
     const indicatorIcon = icons[2];
     const savedStyle = settings.get_enum('running-indicator-style');
@@ -50,7 +65,7 @@ async function checkRenderedRow(dash, settings, icons, move, center) {
             })).sort((a, b) => a.center - b.center);
 
         signal = global.stage.connect('after-paint', () => {
-            const rest = dash._magnifyRest;
+            const rest = magnifyRest(dash);
             const scales = baseline.map(entry => rest?.scales[rest.items.indexOf(entry.item)]);
             if (!scales.every(Number.isFinite))
                 return;
@@ -152,12 +167,11 @@ async function checkRenderedRow(dash, settings, icons, move, center) {
 
         move(100, 100);
         dash.invalidateMagnifyGeometry();
-        for (let attempt = 0; attempt < 100 && (dash._magnifyRebasing ||
-            dash._magnifyLayoutId || dash._magnifyTimeline?.is_playing()); attempt++) {
+        for (let attempt = 0; attempt < 100 && dash._stripTimeline?.is_playing(); attempt++) {
             // eslint-disable-next-line no-await-in-loop -- wait for semantic rebase completion
             await wait(50);
         }
-        check(!dash._magnifyRebasing && !dash._magnifyLayoutId && !dash._magnifyTimeline?.is_playing(),
+        check(!dash._stripTimeline?.is_playing(),
             'leaving the dock must finish the geometry rebase');
         check(dash._box.get_children().every(item => item.translation_x === 0 && item.translation_y === 0),
             'a completed rebase must clear item translations');
@@ -237,7 +251,8 @@ export async function run() {
     const forceAnimations = global.force_animations;
     const saved = {
         fixed: settings.get_boolean('dock-fixed'),
-        manualHide: settings.get_boolean('manualhide'),
+        autohide: settings.get_boolean('autohide'),
+        intellihide: settings.get_boolean('intellihide'),
         fixedIcons: settings.get_boolean('icon-size-fixed'),
         position: settings.get_enum('dock-position'),
         magnify: settings.get_boolean('magnify-icons'),
@@ -253,7 +268,6 @@ export async function run() {
 
     try {
         settings.set_boolean('dock-fixed', true);
-        settings.set_boolean('manualhide', false);
         settings.set_boolean('icon-size-fixed', false);
         settings.set_enum('dock-position', St.Side.BOTTOM);
         settings.set_double('magnify-max-scale', 1.6);
@@ -315,7 +329,7 @@ export async function run() {
         check(icons.every(icon => binScale(icon) === 1), 'icons must start at rest');
         move(160, 120);
         await wait(100);
-        check(!dash._magnifyTimeline, 'off-dock motion must not start a frame timeline');
+        check(!dash._stripTimeline?.is_playing(), 'off-dock motion must not start a frame timeline');
         check(St.Settings.get().enable_animations, 'native test needs animations on');
 
         // Settle over the third icon: it must peak, its neighbours must
@@ -340,7 +354,7 @@ export async function run() {
         check(Math.abs(anchoredX - px) <= 12,
             `magnified icon must stay under the pointer: ${anchoredX} vs ${px}`);
         result.peak = binScale(icons[2]);
-        check(dash._magnifyTimeline && !dash._magnifyTimeline.is_playing(),
+        check(dash._stripTimeline && !dash._stripTimeline.is_playing(),
             'the frame timeline must stop once the pointer has settled on the dock');
         check(icons.every((icon, i) => icon.icon.icon === sourceActors[i] && texture(icon) === sourceTextures[i]),
             'hover must reuse the prepared source actors and textures');
@@ -351,10 +365,11 @@ export async function run() {
         // its new item centers, before the next animation frame.
         dash._resetMagnify();
         dash._magnifyOnPointer();
-        check(dash._magnifyRest, 'stationary hover must capture the reset row');
+        check(magnifyRest(dash), 'stationary hover must capture the reset row');
         const resetOrigin = dash._box.get_transformed_position()[0];
-        check(Math.abs(dash._magnifyRest.axisStart - resetOrigin) <= 1,
-            `rest capture must use the allocated row origin: ${dash._magnifyRest.axisStart} vs ${resetOrigin}`);
+        const {axisStart} = magnifyRest(dash);
+        check(Math.abs(axisStart - resetOrigin) <= 1,
+            `rest capture must use the allocated row origin: ${axisStart} vs ${resetOrigin}`);
         await wait(800);
         check(binScale(icons[2]) > 1.45, 'stationary hover must recover after the row resets');
         result.resetCapture = 'pass';
@@ -449,7 +464,7 @@ export async function run() {
             await wait(40);
         }
         check(binScale(icons[2]) === 1, 'magnification must freeze at rest during a drag');
-        check(!!dash._dragPlaceholder, 'drag over a magnifying dock must show a placeholder');
+        check(dash._store.dropGapIndex >= 0, 'drag over a magnifying dock must show a placeholder');
         button(Clutter.ButtonState.RELEASED);
         pressed = false;
         await wait(600);
@@ -478,7 +493,7 @@ export async function run() {
         const [cancelTargetX, cancelTargetY] = center(dash.getAppIcons()[4]);
         move(cancelTargetX, cancelTargetY);
         await wait(220);
-        check(!!dash._dragPlaceholder, 'drag from launcher over magnifying dock must open a placeholder');
+        check(dash._store.dropGapIndex >= 0, 'drag from launcher over magnifying dock must open a placeholder');
         move(cancelTargetX, cancelTargetY - 120);
         await wait(40);
         button(Clutter.ButtonState.RELEASED);
@@ -491,8 +506,9 @@ export async function run() {
             Math.abs(icon.get_parent().translation_x)));
         check(maxCancelTx <= 3,
             `re-entering during placeholder shrink must not bake ghost spacing: maxTx=${maxCancelTx}`);
-        check(Math.abs(dash._magnifyRest.total - restWidth) <= 3,
-            `re-entering during placeholder shrink must snapshot resting width: ${dash._magnifyRest.total} vs ${restWidth}`);
+        const {total} = magnifyRest(dash);
+        check(Math.abs(total - restWidth) <= 3,
+            `re-entering during placeholder shrink must snapshot resting width: ${total} vs ${restWidth}`);
         result.placeholderCancelWithMagnify = {maxTx: Math.round(maxCancelTx * 100) / 100};
 
         // Leaving settles everything back, and a settled dock stops drawing.
@@ -635,14 +651,16 @@ export async function run() {
         result.idleFrames = frames;
 
         // A hidden dock must release the cursor even with magnification on.
-        settings.set_boolean('manualhide', true);
-        await wait(250);
+        settings.set_boolean('intellihide', false);
+        settings.set_boolean('autohide', true);
+        settings.set_boolean('dock-fixed', false);
+        await wait(700);
         move(px, py);
         await wait(100);
-        check(!dash._magnifyCursorTracker && !dash._magnifyTimeline.is_playing(),
+        check(!dash._magnifyCursorTracker && !dash._stripTimeline.is_playing(),
             'a hidden dock must release the cursor and the frame clock');
         move(100, 100);
-        settings.set_boolean('manualhide', false);
+        settings.set_boolean('dock-fixed', true);
         await wait(400);
         check(!!dash._magnifyCursorTracker, 'revealing the dock must restore cursor tracking');
         result.hiddenCursor = 'pass';
@@ -666,7 +684,8 @@ export async function run() {
         move(100, 100);
         global.settings.set_strv('favorite-apps', favorites);
         settings.set_boolean('dock-fixed', saved.fixed);
-        settings.set_boolean('manualhide', saved.manualHide);
+        settings.set_boolean('autohide', saved.autohide);
+        settings.set_boolean('intellihide', saved.intellihide);
         settings.set_boolean('icon-size-fixed', saved.fixedIcons);
         settings.set_enum('dock-position', saved.position);
         settings.set_boolean('magnify-icons', saved.magnify);

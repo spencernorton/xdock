@@ -12,6 +12,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 extension=$(realpath "$1")
 shift
+# shellcheck source=tests/shell/stop-shell.sh
+source "$here/stop-shell.sh"
 
 run_one() {
     local name=$1 file home log screens expected limit known errors status=0 args=()
@@ -21,8 +23,7 @@ run_one() {
     for _ in $(seq "${screens:-1}"); do args+=(--virtual-monitor 1280x800); done
     home=$(mktemp -d)
     # shellcheck disable=SC2064 # this home, not a later one
-    # A helper of the ended session can still write its cache once.
-    trap "rm -rf '$home' 2>/dev/null || { sleep 0.5; rm -rf '$home'; }" EXIT
+    trap "remove_home '$home'" EXIT
     log="$home/shell.log"
     mkdir -p "$home/data/gnome-shell/extensions/xdock@spencercnorton.github.io" "$home/data/applications"
     mkdir -m 0700 "$home/run"
@@ -86,7 +87,7 @@ run_one() {
     grep -E -A6 'XDOCK-CHECK|JS ERROR:|-CRITICAL' "$log" | tail -n 60 | sed 's/^/     /' || tail -n 30 "$log"
     return 1
 }
-export -f run_one
+export -f run_one remove_home
 export here extension
 
 names=("$@")

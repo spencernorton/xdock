@@ -11,15 +11,10 @@ import {
 } from './dependencies/gi.js';
 
 import {
-    AppMenu,
     AppDisplay,
     Dash,
     Main,
     OverviewControls,
-    PopupMenu,
-    SwitcherPopup,
-    Workspace,
-    WorkspacesView,
 } from './dependencies/shell/ui.js';
 
 import {
@@ -27,13 +22,11 @@ import {
 } from './dependencies/shell/misc.js';
 
 import {Extension} from './dependencies/shell/extensions/extension.js';
+import {resetAppVolume} from './appVolume.js';
 
 import {
-    AppIconIndicators,
     AppIcons,
-    AppIconsDecorator,
     AppLauncher,
-    AppSpread,
     DockDash,
     DesktopIconsIntegration,
     FileManager1API,
@@ -48,34 +41,20 @@ import {
 
 import {animationsEnabled} from './animationSettings.js';
 import {AppBadgeCounts} from './appBadgeCounts.js';
+import {BackgroundApps} from './backgroundApps.js';
 import {DockBlur} from './dockBlur.js';
 import {
     KeyboardShortcuts,
     WorkspaceIsolation,
-    WorkspaceScrollController,
 } from './dockExtras.js';
 import {DashSlideContainer} from './dockSlider.js';
 import {DockRevealTriggers} from './dockTriggers.js';
-import {
-    DeferredTask,
-    LifecycleState,
-    RestorableValue,
-    retryPendingRestorations,
-    runCleanupTasks,
-} from './lifecycle.js';
+import {DeferredTask, runCleanupTasks, startFeature} from './lifecycle.js';
 import {OverviewIntegration} from './overviewIntegration.js';
-import {
-    UnsupportedShellError,
-    formatUnsupportedShellMessage,
-    probeShellCapabilities,
-    runShellCapabilityGate,
-} from './shellApi.js';
 
 const {signals: Signals} = imports;
 const {gettext: __} = Extension;
 
-const STARTUP_RESTORATION_RETRY_INTERVAL = 50;
-const STARTUP_RESTORATION_RETRY_ATTEMPTS = 5;
 const DOCK_CREATION_RETRY_DELAY = 1000;
 
 export const State = Motion.DockMotionState;
@@ -88,33 +67,22 @@ export const HideMode = Object.freeze({
 });
 
 const Labels = Object.freeze({
+    ADJUST: Symbol('adjust'),
     INITIALIZE: Symbol('initialize'),
     LOCATIONS: Symbol('locations'),
     SETTINGS: Symbol('settings'),
     STARTUP_ANIMATION: Symbol('startup-animation'),
 });
 
-const DEFAULT_SHELL_API = Object.freeze({
-    AppDisplay,
-    AppMenu,
-    Dash,
-    Main,
-    OverviewControls,
-    PopupMenu,
-    SwitcherPopup,
-    Workspace,
-    WorkspacesView,
-});
-
 const XDock = GObject.registerClass({
     Properties: {
         'is-main': GObject.ParamSpec.boolean(
             'is-main', 'is-main', 'is-main',
-            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT_ONLY,
+            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT,
             false),
         'monitor-index': GObject.ParamSpec.uint(
             'monitor-index', 'monitor-index', 'monitor-index',
-            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT_ONLY,
+            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT,
             0, GLib.MAXUINT32, 0),
     },
     Signals: {
@@ -133,37 +101,20 @@ const XDock = GObject.registerClass({
             style_class: Theming.PositionStyleClass[this._position],
         });
 
-        this._lifecycle = new LifecycleState(
-            'dock',
-            () => this._cleanup(),
-            (error, operation) => logError(error, `Destroying ${operation}`));
-        this.connect('destroy', () => this._lifecycle.destroy());
+        // Whether everything it owned is given back.
+        this.released = false;
+        this.connect('destroy', () => this._cleanup());
 
         try {
-            this._lifecycle.enable(() => this._initializeDock());
+            this._initializeDock();
         } catch (error) {
-            // LifecycleState already released every owned external resource.
-            // Destroy the partially initialized actor itself before propagating
-            // the original construction failure to DockManager.
+            // Whatever is there already must not stay behind.
             this.destroy();
             throw error;
         }
     }
 
     _initializeDock() {
-        // Seed every cleanup-owned slot before constructing an object that can
-        // fail after publishing signals, sources, or compositor state.
-        this._signalsHandler = null;
-        this._intellihide = null;
-        this._themeManager = null;
-        this._blur = null;
-        this._triggers = null;
-        this._scrollController = null;
-        this.dash = null;
-        this._slider = null;
-        this._motionController = null;
-        this._box = null;
-
         // Load settings
         const {settings} = DockManager;
         this._isHorizontal = (this._position === St.Side.TOP) || (this._position === St.Side.BOTTOM);
@@ -183,6 +134,7 @@ const XDock = GObject.registerClass({
         this._dockState = State.HIDDEN;
 
         // Put dock on the required monitor
+        this.connector = null;
         this._monitor = Main.layoutManager.monitors[this.monitorIndex];
 
         // Stores the dock's shown screen bounds for intellihide, edge leave
@@ -199,7 +151,6 @@ const XDock = GObject.registerClass({
 
         // Create the containers for sliding in and out and
         // centering, turn on track hover
-        // This is the sliding actor whose allocation is to be tracked for input regions
         this._slider = new DashSlideContainer({
             monitor_index: this._monitor.index,
             side: this._position,
@@ -328,26 +279,12 @@ const XDock = GObject.registerClass({
         this._themeManager = new Theming.ThemeManager(this);
         this._signalsHandler.add(this._themeManager, 'updated',
             () => this.dash.syncThemeStyles());
-        this._blur = new DockBlur(this.dash, settings);
+        this._blur = startFeature('the blur behind the dock',
+            () => new DockBlur(this.dash, settings));
 
-        this._signalsHandler.add(DockManager.iconTheme, 'changed', () => {
-            AppIconIndicators.clearDominantColorCache();
-            this.dash.refreshAppIcons();
-        });
+        this._signalsHandler.add(DockManager.iconTheme, 'changed',
+            () => this.dash.refreshAppIcons());
 
-        // Since the actor is not a topLevel child and its parent is now not added to the Chrome,
-        // the allocation change of the parent container (slide in and slideout) doesn't trigger
-        // anymore an update of the input regions. Force the update manually, except during
-        // transient magnification sweeps or active slide frames (finalized on slide completion).
-        this.connect('notify::allocation', () => {
-            if (this.dash?.isMagnifying || this._slider?.isSliding)
-                return;
-            Main.layoutManager._queueUpdateRegions();
-        });
-
-
-        // Since Clutter has no longer ClutterAllocationFlags,
-        // "allocation-changed" signal has been removed. MR !1245
         this.dash._container.connect('notify::allocation', this._updateStaticBox.bind(this));
         this._slider.connect(this._isHorizontal ? 'notify::x' : 'notify::y',
             this._updateStaticBox.bind(this));
@@ -355,9 +292,6 @@ const XDock = GObject.registerClass({
         // Load optional features that need to be activated for one dock only
         if (this.isMain)
             this._enableExtraFeatures();
-        // Load optional features that need to be activated once per dock
-        this._scrollController = new WorkspaceScrollController(this);
-        this._scrollController.sync();
 
         // Add dash container actor and the container to the Chrome.
         this.set_child(this._slider);
@@ -405,25 +339,20 @@ const XDock = GObject.registerClass({
     // A layout pass queued before a settings rebuild can still measure the
     // detached dock. St's default measurement needs a stage theme context.
     vfunc_get_preferred_height(forWidth) {
-        if (!this._lifecycle || this._lifecycle.destroying || this._lifecycle.destroyed || !this.get_stage())
+        if (this.released !== false || !this.get_stage())
             return [0, 0];
         return super.vfunc_get_preferred_height(forWidth);
     }
 
     vfunc_get_preferred_width(forHeight) {
-        if (!this._lifecycle || this._lifecycle.destroying || this._lifecycle.destroyed || !this.get_stage())
+        if (this.released !== false || !this.get_stage())
             return [0, 0];
         return super.vfunc_get_preferred_width(forHeight);
     }
 
     vfunc_allocate(box) {
-        if (!this._lifecycle || this._lifecycle.destroying || this._lifecycle.destroyed || !this.get_stage())
-            return;
-        super.vfunc_allocate(box);
-    }
-
-    get released() {
-        return this._lifecycle.destroyed;
+        if (this.released === false && this.get_stage())
+            super.vfunc_allocate(box);
     }
 
     get position() {
@@ -461,15 +390,6 @@ const XDock = GObject.registerClass({
             return false;
         this._triggers.reveal();
         return true;
-    }
-
-    // Compatibility getters for edge-dwell Shell tests.
-    get _dockDwellTimeoutId() {
-        return this._triggers?.dwellTimeoutId ?? 0;
-    }
-
-    get _dockDwellSignalId() {
-        return this._triggers?.dwellSignalId ?? 0;
     }
 
     /**
@@ -530,6 +450,9 @@ const XDock = GObject.registerClass({
                 (this.translation_y = -this.height));
         }
 
+        // Moving the actor alone does not make the Shell measure its struts.
+        Main.layoutManager._queueUpdateRegions();
+
         this._updateVisibilityMode();
 
         // In case we are already inside the overview when the extension is loaded,
@@ -541,15 +464,16 @@ const XDock = GObject.registerClass({
     }
 
     _cleanup() {
-        const errors = runCleanupTasks([
+        if (this.released)
+            return;
+        this.released = true;
+        runCleanupTasks([
             // Our destroy handler runs before LayoutManager's. Disposing the
             // children can synchronously update struts after Clutter has
             // detached the dock; stop tracking it before those notifications.
             ['chrome tracking', () => Main.layoutManager.untrackChrome(this)],
             // Cancel the delayed-hide source and active slide transition while
-            // the slider and dependent actors are still alive. Retain the
-            // controller if cancellation itself fails so the error remains
-            // inspectable rather than silently discarding its ownership state.
+            // the slider and dependent actors are still alive.
             ['motion controller', () => {
                 this._motionController?.cancel();
                 this._motionController = null;
@@ -566,11 +490,6 @@ const XDock = GObject.registerClass({
             ['dash', () => this.dash?.destroy()],
             ['intellihide', () => this._intellihide?.destroy()],
             ['theme manager', () => this._themeManager?.destroy()],
-            ['workspace switcher popup', () => {
-                const scroll = this._scrollController;
-                this._scrollController = null;
-                scroll?.destroy();
-            }],
             // The slider and box are constructed before they are parented.
             // Destroy them explicitly so a fault anywhere in that interval
             // cannot leak native actors or their direct signal handlers.
@@ -592,7 +511,6 @@ const XDock = GObject.registerClass({
         ], (error, operation) => logError(error, `Destroying dock ${operation}`));
 
         delete this._staticBox;
-        return errors;
     }
 
     _updateAutoHideBarriers() {
@@ -606,12 +524,6 @@ const XDock = GObject.registerClass({
     _bindSettingsChanges() {
         const {settings} = DockManager;
         this._signalsHandler.add([
-            settings,
-            'changed::scroll-action',
-            () => {
-                this._scrollController?.sync();
-            },
-        ], [
             settings,
             'changed::dash-max-icon-size',
             () => {
@@ -664,12 +576,6 @@ const XDock = GObject.registerClass({
             },
         ], [
             settings,
-            'changed::show-apps-always-in-the-edge',
-            () => {
-                this.dash.updateShowAppsButton();
-            },
-        ], [
-            settings,
             'changed::show-apps-at-top',
             () => {
                 this.dash.updateShowAppsButton();
@@ -693,13 +599,6 @@ const XDock = GObject.registerClass({
                 this._trackDock();
                 this._updateAutoHideBarriers();
                 this._updateStaticBox();
-            },
-        ], [
-            settings,
-            'changed::manualhide',
-            () => {
-                this._updateVisibilityMode();
-                this._updateAutoHideBarriers();
             },
         ], [
             settings,
@@ -731,22 +630,10 @@ const XDock = GObject.registerClass({
             () => {
                 this._updateDashVisibility();
             },
-        ],
-        [
-            settings,
-            'changed::extend-height',
-            this._resetPosition.bind(this),
         ], [
             settings,
             'changed::height-fraction',
             this._resetPosition.bind(this),
-        ], [
-            settings,
-            'changed::always-center-icons',
-            () => {
-                this.dash._queueRedisplay();
-                this.dash.invalidateMagnifyGeometry();
-            },
         ], [
             settings,
             'changed::require-pressure-to-show',
@@ -807,7 +694,7 @@ const XDock = GObject.registerClass({
      */
     _updateVisibilityMode() {
         const {settings} = DockManager;
-        if (settings.dockFixed || settings.manualhide) {
+        if (settings.dockFixed) {
             this._autohideIsEnabled = false;
             this._intellihideIsEnabled = false;
         } else {
@@ -837,13 +724,6 @@ const XDock = GObject.registerClass({
      * overview visibility
      */
     _updateDashVisibility() {
-        if (DockManager.settings.manualhide) {
-            this._ignoreHover = true;
-            this._removeAnimations();
-            this._animateOut(0, 0);
-            return;
-        }
-
         if (Main.overview.visibleTarget)
             return;
 
@@ -982,8 +862,6 @@ const XDock = GObject.registerClass({
     }
 
     _completeDockTransition(plan) {
-        Main.layoutManager._queueUpdateRegions();
-
         if (plan.targetProgress === Motion.DockMotionTarget.SHOWN) {
             this.dash.setMagnifyVisible(true);
             // Remove barrier after a short grace delay so the pointer can cross
@@ -1004,11 +882,10 @@ const XDock = GObject.registerClass({
         const [oldX, oldY] = this.get_position();
         const oldSize = this._isHorizontal ? this.width : this.height;
         const wasFixed = this.has_style_class_name('fixed');
-        const wasExtended = this.has_style_class_name('extended');
         // Ensure variables linked to settings are updated.
         this._updateVisibilityMode();
 
-        const {dockFixed: fixedIsEnabled, dockExtended: extendHeight} = DockManager.settings;
+        const {dockFixed: fixedIsEnabled} = DockManager.settings;
 
         if (fixedIsEnabled)
             this.add_style_class_name('fixed');
@@ -1021,9 +898,7 @@ const XDock = GObject.registerClass({
         const workArea = Main.layoutManager.getWorkAreaForMonitor(this.monitorIndex);
 
         let fraction = DockManager.settings.heightFraction;
-        if (extendHeight)
-            fraction = 1;
-        else if ((fraction < 0) || (fraction > 1))
+        if ((fraction < 0) || (fraction > 1))
             fraction = 0.95;
 
         if (this._isHorizontal) {
@@ -1035,14 +910,6 @@ const XDock = GObject.registerClass({
 
             this.x = workArea.x + Math.round((1 - fraction) / 2 * workArea.width);
             this.y = posY;
-
-            if (extendHeight) {
-                this.dash._container.set_width(this.width);
-                this.add_style_class_name('extended');
-            } else {
-                this.dash._container.set_width(-1);
-                this.remove_style_class_name('extended');
-            }
         } else {
             this.height = Math.round(fraction * workArea.height);
 
@@ -1052,20 +919,82 @@ const XDock = GObject.registerClass({
 
             this.x = posX;
             this.y = workArea.y + Math.round((1 - fraction) / 2 * workArea.height);
-
-            if (extendHeight) {
-                this.dash._container.set_height(this.height);
-                this.add_style_class_name('extended');
-            } else {
-                this.dash._container.set_height(-1);
-                this.remove_style_class_name('extended');
-            }
         }
 
         const size = this._isHorizontal ? this.width : this.height;
         if (this.x !== oldX || this.y !== oldY || size !== oldSize ||
-            fixedIsEnabled !== wasFixed || extendHeight !== wasExtended)
+            fixedIsEnabled !== wasFixed)
             this.dash.invalidateMagnifyGeometry();
+    }
+
+    /**
+     * Take a place: another monitor, or the same one with another number, size
+     * or scale. The Shell has new monitor objects after every change.
+     *
+     * @param {number} monitorIndex the monitor's index now
+     * @param {boolean} isMain whether this is the main dock now
+     */
+    adjust(monitorIndex, isMain) {
+        const monitor = Main.layoutManager.monitors[monitorIndex];
+        const moved = ['x', 'y', 'width', 'height', 'geometry_scale'].some(key =>
+            monitor[key] !== this._monitor[key]);
+
+        this.monitorIndex = monitorIndex;
+        this._monitor = monitor;
+        this._slider.monitorIndex = monitorIndex;
+        this._intellihide.monitorIndex = monitorIndex;
+
+        const icons = this.dash.getAppIcons();
+        this.dash._monitorIndex = monitorIndex;
+        for (const icon of icons) {
+            icon.monitorIndex = monitorIndex;
+            icon._syncMonitorIsolation();
+            icon._previewMenu?.fitMonitor();
+            icon._previewMenuStyle = null;
+        }
+        if (moved) {
+            for (const icon of [...icons, this.dash._showAppsIcon]) {
+                icon._menu?.close();
+                icon._previewMenu?.close();
+            }
+            // The place is measured only while no icon is magnified.
+            this.dash._resetMagnify();
+        }
+        // Windows shrink towards their icon, which has its place after a layout.
+        this._signalsHandler.removeWithLabel(Labels.ADJUST);
+        this._signalsHandler.addWithLabel(Labels.ADJUST, global.stage, 'after-paint', () => {
+            this._signalsHandler.removeWithLabel(Labels.ADJUST);
+            this.dash.getAppIcons().forEach(icon => icon._updateWindows());
+        });
+        global.stage.queue_redraw();
+
+        if (isMain !== this.isMain) {
+            this.isMain = isMain;
+            if (isMain) {
+                this._enableExtraFeatures();
+            } else {
+                startFeature('its place in Ctrl+Alt+Tab',
+                    () => Main.ctrlAltTabManager.removeGroup(this.dash));
+            }
+        }
+
+        // The slider leaves room for the panel, which only one monitor has. What
+        // follows needs the new place at once, and a dock that a full-screen
+        // window hid gets one only when it shows.
+        this._slider.queue_relayout();
+        this._resetPosition();
+        this.show();
+        this.get_allocation_box();
+        this._updateStaticBox();
+        this._updateVisibleDesktop();
+        this._updateAutoHideBarriers();
+        this._intellihide.forceUpdate();
+        this._blur?.sync();
+        this.dash._queueRedisplay();
+        // The Shell decides by the place whether a window covers the dock, and
+        // measures the struts only when asked to.
+        Main.layoutManager._updateVisibility();
+        Main.layoutManager._queueUpdateRegions();
     }
 
     _updateVisibleDesktop() {
@@ -1073,6 +1002,9 @@ const XDock = GObject.registerClass({
             return;
 
         const {desktopIconsUsableArea} = DockManager.getDefault();
+        if (!desktopIconsUsableArea)
+            return;
+
         if (this._position === St.Side.BOTTOM)
             desktopIconsUsableArea.setMargins(this.monitorIndex, 0, this._box.height, 0, 0);
         else if (this._position === St.Side.TOP)
@@ -1086,8 +1018,7 @@ const XDock = GObject.registerClass({
     _updateStaticBox() {
         // The panel can change its height before the Shell has started up and
         // this dock is on the stage.
-        if (!this.get_stage() || this.dash?._magnifyInfluence > 0 ||
-            this.dash?._magnifyTimeline?.is_playing())
+        if (!this.get_stage() || this.dash?._store.influence.value > 0)
             return;
 
         this._staticBox.init_rect(
@@ -1102,10 +1033,6 @@ const XDock = GObject.registerClass({
 
         this._intellihide.updateTargetBox(this._staticBox);
         this._updateVisibleDesktop();
-    }
-
-    _removeAnimations() {
-        this._motionController.cancel();
     }
 
     _onDragStart() {
@@ -1134,11 +1061,14 @@ const XDock = GObject.registerClass({
 
     // Optional features to be enabled only for the main Dock
     _enableExtraFeatures() {
-        // Restore dash accessibility
-        Main.ctrlAltTabManager.addGroup(
+        // Restore dash accessibility. GNOME 51 moves the focus with a key
+        // controller on the group, and only a reactive actor gets keys.
+        if (Clutter.KeyController)
+            this.dash.reactive = true;
+        startFeature('its place in Ctrl+Alt+Tab', () => Main.ctrlAltTabManager.addGroup(
             // Translators: the name of the dock where Ctrl+Alt+Tab lists it.
             this.dash, __('Dock'), 'user-bookmarks-symbolic',
-            {focusCallback: timestamp => this._onAccessibilityFocus(timestamp)});
+            {focusCallback: timestamp => this._onAccessibilityFocus(timestamp)}));
     }
 
     _activateApp(appIndex) {
@@ -1160,42 +1090,20 @@ const XDock = GObject.registerClass({
 });
 
 export class DockManager {
-    constructor(extension, {
-        shellApi = DEFAULT_SHELL_API,
-        capabilityProbe = probeShellCapabilities,
-        onFailClosed = null,
-    } = {}) {
+    constructor(extension) {
         if (DockManager._singleton)
             throw new Error('XDock has been already initialized');
 
-        // A previous teardown can retain a failed hasOverview restoration
-        // independently of its destroyed manager. Repair that state before a
-        // new manager is allowed to capture or temporarily change it again.
-        const pendingRestorationErrors = retryPendingRestorations(error =>
-            logError(error, 'Restoring detached startup overview state'));
-        if (pendingRestorationErrors.length)
-            throw pendingRestorationErrors[0].error;
-
-        // This must run before the provisional singleton, settings handlers,
-        // child constructors, stock Dash visibility, or overview injections.
-        // Unsupported Shells therefore retain the untouched stock overview.
-        runShellCapabilityGate(shellApi, () => {}, report => {
-            throw new UnsupportedShellError(report);
-        }, capabilityProbe);
-
         this._destroyed = false;
-        this._destroying = false;
-        this._capabilityFailureLogged = false;
-        this._shellApi = shellApi;
-        this._capabilityProbe = capabilityProbe;
-        this._onFailClosed = onFailClosed;
-        this._overviewIntegration = null;
         this._allDocks = [];
         this._unredirectInhibited = false;
         this._extension = extension;
-        this._startupOverviewOverride = new RestorableValue(
-            () => Main.sessionMode.hasOverview,
-            value => (Main.sessionMode.hasOverview = value));
+        // The Shell's own value, while the overview is left out at the start.
+        this._hasOverview = null;
+        // Whether adjusting the docks is not enough.
+        this._rebuildNeeded = false;
+        // Whether the launcher could not start the last time.
+        this._launcherFailed = false;
         // Replacing docks from BEFORE_REDRAW can invalidate actors already in
         // Clutter's layout snapshot. Own the replacement in a normal idle.
         this._toggleTask = new DeferredTask(
@@ -1238,28 +1146,22 @@ export class DockManager {
 
         this._iconTheme = new St.IconTheme();
 
-        this._desktopIconsUsableArea =
-            new DesktopIconsIntegration.DesktopIconsUsableAreaClass(this._extension);
-        this._oldDash = Main.overview.isDummy ? null : Main.overview.dash;
+        this._desktopIconsUsableArea = startFeature('margins for desktop icons',
+            () => new DesktopIconsIntegration.DesktopIconsUsableAreaClass(this._extension));
         this._overviewIntegration = new OverviewIntegration(this);
         this._discreteGpuAvailable = AppDisplay.discreteGpuAvailable;
-        this._appSpread = new AppSpread.AppSpread();
-        this._notificationsMonitor = new NotificationsMonitor.NotificationsMonitor();
+        this.backgroundApps = this._startPart('marks for background apps', new BackgroundApps());
+        this._notificationsMonitor = this._startPart('counting notifications',
+            new NotificationsMonitor.NotificationsMonitor());
         this._badgeCounts = new AppBadgeCounts(this._settings, this._notificationsMonitor);
-        this._appLauncher = new AppLauncher.AppGridLauncher(this._settings, this._badgeCounts);
+        this._appLauncher = startFeature('its launcher',
+            () => new AppLauncher.AppGridLauncher(this._settings, this._badgeCounts));
 
-        let overviewOpened = Main.overview.visible;
         const ensureRemoteModel = () => {
             const enabled = this._settings.showIconsEmblems;
-            if (enabled && !this._remoteModel)
-                this._remoteModel = new LauncherAPI.LauncherEntryRemoteModel();
-
-            const decorate = enabled && !this._notificationsMonitor.dndMode && overviewOpened;
-            if (decorate && !this._appIconsDecorator) {
-                this._appIconsDecorator = new AppIconsDecorator.AppIconsDecorator();
-            } else if (!decorate) {
-                this._appIconsDecorator?.destroy();
-                delete this._appIconsDecorator;
+            if (enabled && !this._remoteModel) {
+                this._remoteModel = this._startPart('counters and progress that apps send',
+                    new LauncherAPI.LauncherEntryRemoteModel());
             }
 
             // Keep accepting the latest app count while Do Not Disturb hides
@@ -1272,17 +1174,8 @@ export class DockManager {
         };
         ensureRemoteModel();
 
-        this._signalsHandler.add(Main.overview, 'showing', () => {
-            if (!overviewOpened) {
-                overviewOpened = true;
-                ensureRemoteModel();
-            }
-        });
-
-        this._signalsHandler.add(this._notificationsMonitor, 'state-changed',
-            () => ensureRemoteModel());
         this._signalsHandler.add(this._settings, 'changed::show-icons-emblems',
-            () => ensureRemoteModel());
+            ensureRemoteModel);
 
         if (this._discreteGpuAvailable === undefined) {
             const updateDiscreteGpuAvailable = () => {
@@ -1296,7 +1189,7 @@ export class DockManager {
             };
             this._signalsHandler.add(global, 'notify::switcheroo-control',
                 () => updateDiscreteGpuAvailable());
-            updateDiscreteGpuAvailable();
+            startFeature('the choice of a graphics card', updateDiscreteGpuAvailable);
         }
 
         // Connect relevant signals to the toggling function
@@ -1316,11 +1209,15 @@ export class DockManager {
 
         this._tryCreateDocks();
 
-        this._overrideAppMenus();
+        startFeature('its words in the menus of apps',
+            () => this._overviewIntegration.overrideAppMenus());
+    }
 
-        // status variable: true when the overview is shown through the dash
-        // applications button.
-        this._forcedOverview = false;
+    // The icons use such a part all the time. When it cannot start they keep an
+    // empty one, which reports nothing.
+    _startPart(name, part) {
+        startFeature(name, () => part.start(), () => part.destroy());
+        return part;
     }
 
     static getDefault() {
@@ -1341,10 +1238,6 @@ export class DockManager {
 
     get extension() {
         return this._extension;
-    }
-
-    get destroyed() {
-        return this._destroyed;
     }
 
     get settings() {
@@ -1397,10 +1290,6 @@ export class DockManager {
         return AppDisplay.discreteGpuAvailable || this._discreteGpuAvailable;
     }
 
-    get appSpread() {
-        return this._appSpread;
-    }
-
     get notificationsMonitor() {
         return this._notificationsMonitor;
     }
@@ -1415,142 +1304,206 @@ export class DockManager {
     }
 
     _ensureLocations() {
-        const {showMounts, showTrash} = this.settings;
+        const {showMounts, showTrash, isolateLocations} = this.settings;
+        startFeature('trash and disks', () => this._showLocations(showTrash, showMounts),
+            () => this._showLocations(false, false));
 
+        const unhook = () => {
+            Locations.unWrapFileManagerApp();
+            [this._methodInjections, this._propertyInjections].forEach(
+                injections => injections.removeWithLabel(Labels.LOCATIONS));
+        };
+        unhook();
+        if (isolateLocations && (this._trash || this._removables))
+            startFeature('windows for trash and disks', () => this._hookLocations(), unhook);
+    }
+
+    _showLocations(showTrash, showMounts) {
         if (showTrash || showMounts) {
-            if (!this._fm1Client)
-                this._fm1Client = new FileManager1API.FileManager1Client();
-        } else if (this._fm1Client) {
-            this._fm1Client.destroy();
+            this._fm1Client ??= new FileManager1API.FileManager1Client();
+        } else {
+            this._fm1Client?.destroy();
             this._fm1Client = null;
         }
 
-        if (showMounts && !this._removables) {
-            this._removables = new Locations.Removables();
-        } else if (!showMounts && this._removables) {
-            this._removables.destroy();
+        if (showMounts) {
+            this._removables ??= new Locations.Removables();
+        } else {
+            this._removables?.destroy();
             this._removables = null;
         }
 
-        if (showTrash && !this._trash) {
-            this._trash = new Locations.Trash();
-        } else if (!showTrash && this._trash) {
-            this._trash.destroy();
+        if (showTrash) {
+            this._trash ??= new Locations.Trash();
+            // Now, and not while the dash collects its icons.
+            this._trash.getApp();
+        } else {
+            this._trash?.destroy();
             this._trash = null;
         }
+    }
 
-        Locations.unWrapFileManagerApp();
-        [this._methodInjections, this._propertyInjections].forEach(
-            injections => injections.removeWithLabel(Labels.LOCATIONS));
+    // A window that shows the trash or a disk belongs to that icon.
+    _hookLocations() {
+        const fileManagerApp = Locations.wrapFileManagerApp();
 
-        if (showMounts || showTrash) {
-            if (this.settings.isolateLocations) {
-                const fileManagerApp = Locations.wrapFileManagerApp();
+        this._methodInjections.addWithLabel(Labels.LOCATIONS, [
+            Shell.AppSystem.prototype, 'get_running',
+            function (originalMethod, ...args) {
+                /* eslint-disable no-invalid-this */
+                const runningApps = originalMethod.call(this, ...args);
+                const locationApps = Locations.getRunningApps();
+                if (!locationApps.length)
+                    return runningApps;
 
-                this._methodInjections.addWithLabel(Labels.LOCATIONS, [
-                    Shell.AppSystem.prototype, 'get_running',
-                    function (originalMethod, ...args) {
-                        /* eslint-disable no-invalid-this */
-                        const runningApps = originalMethod.call(this, ...args);
-                        const locationApps = Locations.getRunningApps();
-                        if (!locationApps.length)
-                            return runningApps;
+                const fileManagerIdx = runningApps.indexOf(fileManagerApp);
+                if (fileManagerIdx > -1 && fileManagerApp?.state !== Shell.AppState.RUNNING)
+                    runningApps.splice(fileManagerIdx, 1);
 
-                        const fileManagerIdx = runningApps.indexOf(fileManagerApp);
-                        if (fileManagerIdx > -1 && fileManagerApp?.state !== Shell.AppState.RUNNING)
-                            runningApps.splice(fileManagerIdx, 1);
+                return [...runningApps, ...locationApps].sort(Utils.shellAppCompare);
+                /* eslint-enable no-invalid-this */
+            },
+        ],
+        [
+            Shell.WindowTracker.prototype, 'get_window_app',
+            function (originalMethod, window) {
+                /* eslint-disable no-invalid-this */
+                const locationApp = Locations.getRunningApps().find(a =>
+                    a.get_windows().includes(window));
+                return locationApp ?? originalMethod.call(this, window);
+                /* eslint-enable no-invalid-this */
+            },
+        ],
+        [
+            Shell.WindowTracker.prototype, 'get_app_from_pid',
+            function (originalMethod, pid) {
+                /* eslint-disable no-invalid-this */
+                const locationApp = Locations.getRunningApps().find(a =>
+                    a.get_pids().includes(pid));
+                return locationApp ?? originalMethod.call(this, pid);
+                /* eslint-enable no-invalid-this */
+            },
+        ]);
 
-                        return [...runningApps, ...locationApps].sort(Utils.shellAppCompare);
-                        /* eslint-enable no-invalid-this */
-                    },
-                ],
-                [
-                    Shell.WindowTracker.prototype, 'get_window_app',
-                    function (originalMethod, window) {
-                        /* eslint-disable no-invalid-this */
-                        const locationApp = Locations.getRunningApps().find(a =>
-                            a.get_windows().includes(window));
-                        return locationApp ?? originalMethod.call(this, window);
-                        /* eslint-enable no-invalid-this */
-                    },
-                ],
-                [
-                    Shell.WindowTracker.prototype, 'get_app_from_pid',
-                    function (originalMethod, pid) {
-                        /* eslint-disable no-invalid-this */
-                        const locationApp = Locations.getRunningApps().find(a =>
-                            a.get_pids().includes(pid));
-                        return locationApp ?? originalMethod.call(this, pid);
-                        /* eslint-enable no-invalid-this */
-                    },
-                ]);
-
-                const {get: defaultFocusAppGetter} = Object.getOwnPropertyDescriptor(
-                    Shell.WindowTracker.prototype, 'focus_app');
-                this._propertyInjections.addWithLabel(Labels.LOCATIONS,
-                    Shell.WindowTracker.prototype, 'focus_app', {
-                        get() {
-                            const locationApp = Locations.getRunningApps().find(a => a.isFocused);
-                            return locationApp ?? defaultFocusAppGetter.call(this);
-                        },
-                    });
-            }
-        }
+        const {get: defaultFocusAppGetter} = Object.getOwnPropertyDescriptor(
+            Shell.WindowTracker.prototype, 'focus_app');
+        this._propertyInjections.addWithLabel(Labels.LOCATIONS,
+            Shell.WindowTracker.prototype, 'focus_app', {
+                get() {
+                    const locationApp = Locations.getRunningApps().find(a => a.isFocused);
+                    return locationApp ?? defaultFocusAppGetter.call(this);
+                },
+            });
     }
 
     _toggle() {
-        if (this._destroying || this._destroyed)
+        this._rebuildNeeded = true;
+        this._queueAdjust();
+    }
+
+    _queueAdjust() {
+        if (!this._destroyed)
+            this._toggleTask.schedule(() => this._adjustDocks());
+    }
+
+    /**
+     * Fit the docks to the monitors there are now. The dock of a monitor that
+     * is still there stays the same one.
+     */
+    _adjustDocks() {
+        const places = this._monitorsForDocks();
+        // While monitors are plugged Mutter can have none for a moment. Another
+        // change follows when they are back.
+        if (!places.length)
             return;
 
-        // This rebuild has a retry of its own.
-        this._retryTask.cancel();
-        this._toggleTask.schedule(() => this._rebuildDocks());
+        if (this._rebuildNeeded || !this._allDocks.length || this._findStockDash() !== this._oldDash) {
+            this._rebuildDocks();
+            return;
+        }
+
+        try {
+            this._placeDocks(places);
+        } catch (error) {
+            logError(error, 'XDock could not adjust its docks and builds them anew');
+            this._rebuildDocks();
+        }
+    }
+
+    _placeDocks(places) {
+        // A monitor can get another number, so ask by its connector.
+        const docks = new Map();
+        const spare = [];
+        for (const dock of this._allDocks) {
+            const index = dock.connector
+                ? Utils.getMonitorManager().get_monitor_for_connector(dock.connector) : -1;
+            if (places.includes(index) && !docks.has(index))
+                docks.set(index, dock);
+            else
+                spare.push(dock);
+        }
+        // The only dock goes along with the main monitor, and a monitor can
+        // come back with another connector.
+        for (const index of places) {
+            if (!docks.has(index) && spare.length)
+                docks.set(index, spare.shift());
+        }
+
+        // It belongs to a dock, or to a screen edge, that may not be there now.
+        this._appLauncher?.close({animate: false});
+        const newMain = docks.get(places[0]) !== this.mainDock;
+        if (newMain)
+            this._overviewIntegration.restoreDash();
+        this._desktopIconsUsableArea?.resetMargins();
+        if (spare.length) {
+            // These can wait to take the numbers off a dock.
+            this._keyboardShortcuts.destroy();
+            spare.forEach(dock => dock.destroy());
+            this._startKeyboardShortcuts();
+        }
+
+        places.forEach((index, i) => {
+            if (docks.has(index))
+                docks.get(index).adjust(index, i === 0);
+            else
+                docks.set(index, this._createDock({monitorIndex: index, isMain: i === 0}));
+        });
+        this._allDocks = places.map(index => docks.get(index));
+        this._rememberConnectors();
+        if (newMain) {
+            this._prepareMainDash();
+            this._prewarmLauncher();
+        }
+        this.dockVisibilityChanged();
+    }
+
+    _rememberConnectors() {
+        startFeature('the names of the monitors', () => {
+            for (const monitor of Utils.getMonitorManager().get_logical_monitors()) {
+                const dock = this.getDockByMonitor(monitor.get_number());
+                if (dock)
+                    dock.connector = monitor.get_monitors()[0].get_connector();
+            }
+        });
+    }
+
+    _startKeyboardShortcuts() {
+        this._keyboardShortcuts = new KeyboardShortcuts();
+        startFeature('keyboard shortcuts', () => this._keyboardShortcuts.enable(),
+            () => this._keyboardShortcuts.destroy());
     }
 
     _rebuildDocks(retry = true) {
-        if (this._destroying || this._destroyed)
-            return;
-
+        this._rebuildNeeded = false;
         // The old docks can have failed since this rebuild was asked for.
         this._retryTask.cancel();
 
-        const supported = runShellCapabilityGate(this._shellApi,
-            () => true,
-            report => {
-                this._failClosedForUnsupportedShell(report);
-                return false;
-            }, this._capabilityProbe);
-        if (!supported)
-            return;
-
         // Whatever could not be released is logged by now. It is no reason to
         // leave the user without a dock.
-        this._restoreDash(true);
-        if (this._destroying || this._destroyed)
-            return;
-
+        this._overviewIntegration.restoreDash();
         this._deleteDocks();
-        if (this._destroying || this._destroyed)
-            return;
-
-        try {
-            if (!this._tryCreateDocks(retry))
-                return;
-        } catch (error) {
-            if (!(error instanceof UnsupportedShellError))
-                throw error;
-
-            // The mutation-boundary probe can observe a session-mode
-            // replacement that raced the first probe above. At this point
-            // the previous custom docks are already gone and stock Dash is
-            // restored, so tear down the remaining manager state as well.
-            this._failClosedForUnsupportedShell(error.report);
-            return;
-        }
-        if (this._destroying || this._destroyed)
-            return;
-
-        this.emit('toggled');
+        if (!this._destroyed && this._tryCreateDocks(retry))
+            this.emit('toggled');
     }
 
     /**
@@ -1567,9 +1520,6 @@ export class DockManager {
             this._createDocks();
             return true;
         } catch (error) {
-            if (error instanceof UnsupportedShellError)
-                throw error;
-
             this.dockCreationFailed(error);
             return false;
         }
@@ -1581,15 +1531,12 @@ export class DockManager {
      * @param {Error} error what went wrong
      */
     dockCreationFailed(error) {
-        this._restoreDash(true);
+        this._overviewIntegration.restoreDash();
         // Restoring the dash drops the handler that does this after the start.
-        if (!Main.layoutManager._startingUp) {
-            this._runCleanupTasks([
-                ['startup overview state', () => this._restoreStartupOverview()],
-            ]);
-        }
+        if (!Main.layoutManager._startingUp)
+            this.restoreStartupOverview();
         this._deleteDocks();
-        if (this._destroying || this._destroyed)
+        if (this._destroyed)
             return;
 
         if (this._retryCreation) {
@@ -1672,10 +1619,6 @@ export class DockManager {
                         this.settings.emit('changed::dock-fixed', 'dock-fixed');
                     this.emit('dock-changed');
                 }));
-
-        Object.defineProperties(this.settings, {
-            dockExtended: {get: () => this.settings.extendHeight},
-        });
     }
 
     _bindSettingsChanges() {
@@ -1683,23 +1626,27 @@ export class DockManager {
         this._signalsHandler.addWithLabel(Labels.SETTINGS, [
             Utils.getMonitorManager(),
             'monitors-changed',
-            this._toggle.bind(this),
+            this._queueAdjust.bind(this),
         ], [
             Main.sessionMode,
             'updated',
-            this._toggle.bind(this),
+            () => {
+                // A session without an overview can be followed by one with it.
+                if (!this._allDocks.length || this._findStockDash() !== this._oldDash)
+                    this._queueAdjust();
+            },
         ], [
             this._settings,
             'changed::multi-monitor',
-            this._toggle.bind(this),
+            this._queueAdjust.bind(this),
         ], [
             this._settings,
             'changed::preferred-monitor',
-            this._toggle.bind(this),
+            this._queueAdjust.bind(this),
         ], [
             this._settings,
             'changed::preferred-monitor-by-connector',
-            this._toggle.bind(this),
+            this._queueAdjust.bind(this),
         ], [
             this._settings,
             'changed::dock-position',
@@ -1721,7 +1668,7 @@ export class DockManager {
             signal,
             () => {
                 if (this._settings.hideMode !== HideMode.OVERLAP)
-                    this._desktopIconsUsableArea.resetMargins();
+                    this._desktopIconsUsableArea?.resetMargins();
             },
         ]), [
             this._settings,
@@ -1729,7 +1676,7 @@ export class DockManager {
             () => {
                 this._allDocks.forEach(dock => this._syncShowAppsButtonMode(dock));
                 if (this._settings.showAppsAction !== 1 /* launcher */)
-                    this._appLauncher.close();
+                    this._appLauncher?.close();
                 else
                     this._prewarmLauncher();
             },
@@ -1739,108 +1686,77 @@ export class DockManager {
             'isolate-workspaces', value => value || undefined);
     }
 
-    _createDocks() {
-        // Keep this guard at the mutation boundary as well as in the
-        // constructor. Session-mode changes can replace overview internals
-        // while the extension remains loaded.
-        runShellCapabilityGate(this._shellApi, () => {}, report => {
-            throw new UnsupportedShellError(report);
-        }, this._capabilityProbe);
+    /**
+     * @returns {Dash.Dash} the overview's own dash, or null without an overview
+     */
+    _findStockDash() {
+        if (Main.overview.isDummy)
+            return null;
 
-        // If there are no monitors (headless configurations, but it can also
-        // happen temporary while disconnecting and reconnecting monitors), just
-        // do nothing. When a monitor will be connected we we'll be notified and
-        // and thus create the docks. This prevents pointing trying to access
-        // monitors throughout the code, were we are assuming that at least the
-        // primary monitor is present.
-        if (Main.layoutManager.monitors.length <= 0)
+        // The overview answers with the dash it uses now. When another dock
+        // put its own there, treating that one as the stock dash would
+        // squeeze the other dock to nothing.
+        return startFeature('the dash of the overview', () =>
+            this.overviewControls.get_children().find(
+                child => child instanceof Dash.Dash) ?? Main.overview.dash);
+    }
+
+    /**
+     * @returns {number[]} the monitors that get a dock, the main dock's first
+     */
+    _monitorsForDocks() {
+        const {monitors, primaryIndex} = Main.layoutManager;
+        // There are none in headless configurations, and for a moment while
+        // monitors are disconnected and connected again.
+        if (!monitors.length)
+            return [];
+
+        let preferred = this.settings.preferredMonitor;
+        if (preferred === -2) {
+            preferred = Utils.getMonitorManager().get_monitor_for_connector(
+                this.settings.preferredMonitorByConnector);
+        } else if (preferred >= 0) {
+            // The setting counts from the primary monitor on, as Gdk once did,
+            // the Shell in Mutter's order.
+            preferred = (primaryIndex + preferred) % monitors.length;
+        }
+
+        // With a dock on every monitor the main one is on the primary monitor,
+        // and so is the only one when the monitor asked for is not connected.
+        if (this.settings.multiMonitor || preferred < 0 || preferred > monitors.length - 1)
+            preferred = primaryIndex;
+
+        const others = monitors.map((_monitor, index) => index).filter(index => index !== preferred);
+        return this.settings.multiMonitor ? [preferred, ...others] : [preferred];
+    }
+
+    _createDocks() {
+        const places = this._monitorsForDocks();
+        if (!places.length)
             return;
 
-        // Session-mode transitions can create a real overview after this
-        // manager started against a dummy one. Capture that newly-created stock
-        // Dash before constructing or publishing its replacement.
-        if (!Main.overview.isDummy) {
-            // The overview answers with the dash it uses now. When another dock
-            // put its own there, treating that one as the stock dash would
-            // squeeze the other dock to nothing.
-            this._oldDash = this.overviewControls.get_children().find(
-                child => child instanceof Dash.Dash) ?? Main.overview.dash;
-        }
-
-        this._preferredMonitorIndex = this.settings.preferredMonitor;
-        if (this._preferredMonitorIndex === -2) {
-            const monitorManager = Utils.getMonitorManager();
-            this._preferredMonitorIndex = monitorManager.get_monitor_for_connector(
-                this.settings.preferredMonitorByConnector);
-        } else if (this._preferredMonitorIndex >= 0) {
-            // Primary monitor used to be always 0 in Gdk, but the shell has a different
-            // concept (where the order depends on mutter order).
-            // So even if now the extension settings may use the same logic of the shell
-            // we prefer not to break the previously configured systems, and so we still
-            // assume that the gsettings monitor numbering follows the old strategy.
-            // This ensure the indexing in the settings and in the shell are matched,
-            // i.e. that we start counting from the primaryMonitorIndex
-            this._preferredMonitorIndex =
-                (Main.layoutManager.primaryIndex + this._preferredMonitorIndex) %
-                Main.layoutManager.monitors.length;
-        }
-
-        // In case of multi-monitor, we consider the dock on the primary monitor
-        // to be the preferred (main) one regardless of the settings the dock
-        // goes on the primary monitor also if the settings are inconsistent
-        // (e.g. desired monitor not connected).
-        if (this.settings.multiMonitor ||
-            this._preferredMonitorIndex < 0 ||
-            this._preferredMonitorIndex > Main.layoutManager.monitors.length - 1)
-            this._preferredMonitorIndex = Main.layoutManager.primaryIndex;
-
+        // The session can have got a real overview since the last time. Find its
+        // dash before building the one in its place.
+        this._oldDash = this._findStockDash();
 
         // First we create the main Dock, to get the extra features to bind to this one
-        this._createDock({
-            monitorIndex: this._preferredMonitorIndex,
-            isMain: true,
-        });
+        this._createDock({monitorIndex: places[0], isMain: true});
 
         // Make the necessary changes to Main.overview.dash
         this._prepareMainDash();
 
-        if (this.settings.multiMonitor) {
-            const nMon = Main.layoutManager.monitors.length;
-            for (let iMon = 0; iMon < nMon; iMon++) {
-                if (iMon === this._preferredMonitorIndex)
-                    continue;
-
-                this._createDock({monitorIndex: iMon});
-            }
-        }
+        for (const monitorIndex of places.slice(1))
+            this._createDock({monitorIndex});
+        this._rememberConnectors();
 
         // Load optional features. We load *after* the docks are created, since
         // we need to connect the signals to all dock instances.
         this._workspaceIsolation = new WorkspaceIsolation();
         this._workspaceIsolation.enable();
-        this._keyboardShortcuts = new KeyboardShortcuts();
-        this._keyboardShortcuts.enable();
+        this._startKeyboardShortcuts();
         this._prewarmLauncher();
 
         this.emit('docks-ready');
-    }
-
-    _failClosedForUnsupportedShell(report) {
-        if (this._capabilityFailureLogged)
-            return this.destroy();
-
-        this._capabilityFailureLogged = true;
-        const message = formatUnsupportedShellMessage(report);
-        const onFailClosed = this._onFailClosed;
-        this._onFailClosed = null;
-        try {
-            onFailClosed?.(this);
-        } catch (error) {
-            logError(error, 'Releasing failed XDock manager export');
-        }
-        const errors = this.destroy();
-        log(message);
-        return errors;
     }
 
     _createDock(params) {
@@ -1890,21 +1806,37 @@ export class DockManager {
     }
 
     _prepareMainDash() {
-        this._overviewIntegration.prepareMainDash(this._oldDash);
+        const overview = this._overviewIntegration;
+        startFeature('its place in the overview',
+            () => overview.prepareMainDash(this._oldDash), () => {
+                overview.restoreDash();
+                // Nothing else would give it back while the Shell starts.
+                this.restoreStartupOverview();
+            });
+        startFeature('its start animation',
+            () => overview.prepareStartup(), () => overview.skipStartup());
     }
 
-    _restoreStartupOverview() {
-        return this._startupOverviewOverride?.restore();
+    // The Shell opens the overview at the start only if the session has one.
+    skipStartupOverview() {
+        this._hasOverview ??= Main.sessionMode.hasOverview;
+        Main.sessionMode.hasOverview = false;
+    }
+
+    restoreStartupOverview() {
+        if (this._hasOverview !== null)
+            Main.sessionMode.hasOverview = this._hasOverview;
+        this._hasOverview = null;
     }
 
     _deleteDocks() {
         const workspaceIsolation = this._workspaceIsolation;
         const keyboardShortcuts = this._keyboardShortcuts;
-        const docks = [...this._allDocks ?? []];
+        const docks = [...this._allDocks];
         this._workspaceIsolation = null;
         this._keyboardShortcuts = null;
 
-        const errors = this._runCleanupTasks([
+        this._runCleanupTasks([
             ['workspace isolation', () => workspaceIsolation?.destroy()],
             ['keyboard shortcuts', () => keyboardShortcuts?.destroy()],
             ['desktop icon margins', () => this._desktopIconsUsableArea?.resetMargins()],
@@ -1921,19 +1853,22 @@ export class DockManager {
 
         this._allDocks = [];
         this._updateUnredirect();
-        return errors;
-    }
-
-    _restoreDash(bestEffort = false) {
-        return this._overviewIntegration?.restoreDash(bestEffort) ?? [];
     }
 
     get overviewControls() {
         return Main.overview._overview.controls;
     }
 
+    get appLauncher() {
+        return this._appLauncher;
+    }
+
     get searchController() {
         return this.overviewControls._searchController;
+    }
+
+    get _usesLauncher() {
+        return this.settings.showAppsAction === 1 && this._appLauncher !== null;
     }
 
     // With the launcher chosen, the Applications button stops being a toggle:
@@ -1943,22 +1878,71 @@ export class DockManager {
     // launcher used to follow `checked` instead, and so opened on top of the
     // app grid every time Super+A showed it.
     _syncShowAppsButtonMode(dock) {
-        const launcher = this.settings.showAppsAction === 1;
-        dock.dash.showAppsButton.toggle_mode = !launcher;
+        dock.dash.showAppsButton.toggle_mode = !this._usesLauncher;
+    }
+
+    // It is built only when it is needed. One failure can be chance, and the
+    // overview takes over that time. After two in a row it does so for good.
+    _tryLauncher(start) {
+        let works = true;
+        startFeature('its launcher', start, () => {
+            works = false;
+            if (!this._launcherFailed)
+                return;
+            const launcher = this._appLauncher;
+            this._appLauncher = null;
+            this._allDocks.forEach(dock => this._syncShowAppsButtonMode(dock));
+            launcher?.destroy();
+        });
+        this._launcherFailed = !works;
+        return works;
     }
 
     _prewarmLauncher() {
-        if (this.settings.showAppsAction === 1 /* launcher */)
-            this._appLauncher?.schedulePrewarm(() => this.mainDock?.dash.showAppsButton);
+        if (this._usesLauncher) {
+            this._appLauncher.schedulePrewarm(() => this.mainDock?.dash.showAppsButton,
+                start => this._tryLauncher(start));
+        }
     }
 
     _onShowAppsButtonClicked(button) {
-        if (this.settings.showAppsAction !== 1 /* launcher */)
-            return;
+        if (this._usesLauncher)
+            this._openLauncher(() => this._appLauncher.toggle(button));
+    }
 
+    toggleLauncher(dock) {
+        if (this._appLauncher?.isOpen)
+            this._appLauncher.close();
+        else
+            this._openLauncher(() => this._appLauncher.open(this._getLauncherAnchor(dock)));
+    }
+
+    _openLauncher(open) {
         if (Main.overview.visible)
             Main.overview.hide();
-        this._appLauncher.toggle(button);
+        if (!this._appLauncher || !this._tryLauncher(open))
+            Main.overview.show(OverviewControls.ControlsState.APP_GRID);
+    }
+
+    // The Applications button can be switched off, and a full-screen window
+    // hides the whole dock. The key then opens the launcher from the middle of
+    // the dock, or of the screen edge where the dock would be.
+    _getLauncherAnchor({dash, monitorIndex}) {
+        const anchor = [dash.showAppsButton, dash].find(actor => actor.mapped);
+        if (anchor)
+            return anchor;
+
+        const {layoutManager} = Main;
+        const {x, y, width, height} = layoutManager.monitors[monitorIndex];
+        const [alongX, alongY] = {
+            [St.Side.TOP]: [0.5, 0],
+            [St.Side.RIGHT]: [1, 0.5],
+            [St.Side.BOTTOM]: [0.5, 1],
+            [St.Side.LEFT]: [0, 0.5],
+        }[Utils.getPosition()];
+        layoutManager.setDummyCursorGeometry(
+            x + Math.round(width * alongX), y + Math.round(height * alongY), 0, 0);
+        return layoutManager.dummyCursor;
     }
 
     _onShowAppsButtonToggled(button) {
@@ -1987,31 +1971,24 @@ export class DockManager {
         this.searchController._setSearchActive(false);
     }
 
-    _overrideAppMenus() {
-        this._overviewIntegration.overrideAppMenus();
-    }
-
     destroy() {
-        if (this._destroyed || this._destroying)
-            return [];
+        if (this._destroyed)
+            return;
 
-        this._destroying = true;
-        const startupOverviewOverride = this._startupOverviewOverride;
-        const errors = [];
+        this._destroyed = true;
         try {
-            errors.push(...this._runCleanupTasks([
-                ['pending dock recreation', () => this._toggleTask?.deactivate()],
-                ['pending dock creation retry', () => this._retryTask?.deactivate()],
-                ['startup overview state', () => this._restoreStartupOverview()],
+            this._runCleanupTasks([
+                ['pending dock recreation', () => this._toggleTask.deactivate()],
+                ['pending dock creation retry', () => this._retryTask.deactivate()],
+                ['startup overview state', () => this.restoreStartupOverview()],
                 ['destroy signal', () => this.emit('destroy')],
                 ['overview integration', () => this._overviewIntegration?.destroy()],
                 ['dock deletion', () => this._deleteDocks()],
                 ['recently clicked app state', () => AppIcons.resetRecentlyClickedApp()],
-                ['dominant color cache', () => AppIconIndicators.clearDominantColorCache()],
+                ['app volume state', () => resetAppVolume()],
                 ['file manager client', () => this._fm1Client?.destroy()],
-                ['application spread', () => this._appSpread?.destroy()],
+                ['background apps', () => this.backgroundApps?.destroy()],
                 ['application launcher', () => this._appLauncher?.destroy()],
-                ['application icon decorator', () => this._appIconsDecorator?.destroy()],
                 ['application badge counts', () => this._badgeCounts?.destroy()],
                 ['notifications monitor', () => this._notificationsMonitor?.destroy()],
                 ['trash integration', () => this._trash?.destroy()],
@@ -2022,69 +1999,15 @@ export class DockManager {
                 ['global signal handler', () => this._signalsHandler?.destroy()],
                 ['method injection handler', () => this._methodInjections?.destroy()],
                 ['property injection handler', () => this._propertyInjections?.destroy()],
-            ]));
-            return errors;
+            ]);
         } finally {
-            // Cleanup callbacks can synchronously queue work, and cancellation
-            // itself can fail. Deactivation blocks both cases; retry cancellation
-            // and startup restoration after every callback has finished.
-            errors.push(...this._runCleanupTasks([
-                ['pending dock recreation final cancellation', () =>
-                    this._toggleTask?.cancel()],
-                ['pending dock creation retry final cancellation', () =>
-                    this._retryTask?.cancel()],
-                ['startup overview state final restoration', () =>
-                    this._restoreStartupOverview()],
-                ['startup overview state deferred restoration', () => {
-                    if (!startupOverviewOverride?.active)
-                        return;
-
-                    // This callback owns only the RestorableValue and global
-                    // Shell state. It never dereferences the manager after the
-                    // manager's teardown has released its children.
-                    startupOverviewOverride.restoreEventually(callback =>
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT,
-                            STARTUP_RESTORATION_RETRY_INTERVAL, () => {
-                                callback();
-                                return GLib.SOURCE_REMOVE;
-                            }), {
-                        attempts: STARTUP_RESTORATION_RETRY_ATTEMPTS,
-                        onError: (error, attempt) => logError(error,
-                            `Restoring startup overview state (deferred attempt ${attempt})`),
-                    });
-                }],
-            ]));
-            this._workspaceIsolation = null;
-            this._keyboardShortcuts = null;
-            this._allDocks = [];
-            this._fm1Client = null;
-            this._notificationsMonitor = null;
-            this._badgeCounts = null;
-            this._appSpread = null;
-            this._appLauncher = null;
-            this._trash = null;
-            this._removables = null;
-            this._iconTheme = null;
-            this._remoteModel = null;
-            this._appIconsDecorator = null;
-            this._settings = null;
-            this._appSwitcherSettings = null;
-            this._startupOverviewOverride = null;
-            this._shellApi = null;
-            this._capabilityProbe = null;
-            this._onFailClosed = null;
-            this._oldDash = null;
-            this._desktopIconsUsableArea = null;
-            this._signalsHandler = null;
-            this._methodInjections = null;
-            this._overviewIntegration = null;
-            this._propertyInjections = null;
-            this._extension = null;
-            this._destroying = false;
-            this._destroyed = true;
-
-            if (DockManager._singleton === this)
-                DockManager._singleton = null;
+            // Whoever still holds this object must not hold all of the dock.
+            for (const key of ['_settings', '_appSwitcherSettings', '_iconTheme', '_oldDash',
+                '_overviewIntegration', '_notificationsMonitor', '_badgeCounts', '_appLauncher',
+                '_remoteModel', '_fm1Client', '_trash', '_removables', '_desktopIconsUsableArea',
+                '_signalsHandler', '_methodInjections', '_propertyInjections', '_extension'])
+                this[key] = null;
+            DockManager._singleton = null;
         }
     }
 }

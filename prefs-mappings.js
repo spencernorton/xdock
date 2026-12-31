@@ -1,6 +1,7 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
-// Pure settings mappings shared by prefs.js and Node tests (no GNOME imports).
+// The choices of the options window that span several settings, as plain data:
+// prefs.js applies them, Node tests them.
 
 export const HideMode = Object.freeze({
     NEVER: 0,
@@ -8,142 +9,63 @@ export const HideMode = Object.freeze({
     ALWAYS: 2,
 });
 
-/**
- * Build the Show On combo entries: "Primary Display" first, followed by one
- * entry for each currently connected (active) display.
- *
- * @param {Array<{active: boolean, connector: string, index: number}>} monitors
- * @returns {Array<{isPrimaryEntry: boolean, connector: string|null, monitor: object|null}>}
- */
-export function buildMonitorEntries(monitors) {
-    const entries = [{isPrimaryEntry: true, connector: null, monitor: null}];
-    for (const monitor of monitors) {
-        if (!monitor.active)
-            continue;
-        entries.push({
-            isPrimaryEntry: false,
-            connector: monitor.connector,
-            monitor,
-        });
-    }
-    return entries;
-}
+export const HIDE_MODE_SETTINGS = Object.freeze([
+    {'dock-fixed': true, 'autohide': true, 'intellihide': true},
+    {'dock-fixed': false, 'autohide': true, 'intellihide': true},
+    {'dock-fixed': false, 'autohide': true, 'intellihide': false},
+]);
 
 /**
- * Resolve which index in `entries` represents the current Show On settings.
- *
- * @param {Array<{isPrimaryEntry: boolean, connector: string|null, monitor: object|null}>} entries
- * @param {{preferredMonitor: number, preferredMonitorByConnector: string}} state
- * @returns {number} selected index in `entries`
- */
-export function resolveMonitorSelection(entries, {preferredMonitor, preferredMonitorByConnector}) {
-    if (preferredMonitor === 0 || preferredMonitor === -1)
-        return 0;
-
-    if (preferredMonitor === -2) {
-        if (!preferredMonitorByConnector || preferredMonitorByConnector === 'primary')
-            return 0;
-        const match = entries.findIndex(entry =>
-            !entry.isPrimaryEntry && entry.connector === preferredMonitorByConnector);
-        return match >= 0 ? match : 0;
-    }
-
-    const legacyMatch = entries.findIndex(entry =>
-        !entry.isPrimaryEntry && entry.monitor?.index === preferredMonitor);
-    return legacyMatch >= 0 ? legacyMatch : 0;
-}
-
-/**
- * Apply a user-selected Show On entry to GSettings. Choosing "Primary Display"
- * writes only `preferred-monitor=0` (never a connector); choosing a connected
- * display writes `preferred-monitor=-2` and its connector.
- *
- * @param {Array<{isPrimaryEntry: boolean, connector: string|null}>} entries
- * @param {number} selectedIndex
- * @param {object} settings GSettings-compatible object
- * @param {Function} [createBatchSettings] factory for an atomic delay/apply GSettings instance
- * @returns {boolean} true when a valid entry was applied
- */
-export function applyMonitorSelection(entries, selectedIndex, settings, createBatchSettings = null) {
-    if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= entries.length)
-        return false;
-
-    const entry = entries[selectedIndex];
-    if (entry.isPrimaryEntry) {
-        settings.set_int('preferred-monitor', 0);
-        return true;
-    }
-
-    if (!entry.connector)
-        return false;
-
-    if (createBatchSettings) {
-        const batch = createBatchSettings();
-        batch.delay();
-        batch.set_string('preferred-monitor-by-connector', entry.connector);
-        batch.set_int('preferred-monitor', -2);
-        batch.apply();
-    } else {
-        settings.set_string('preferred-monitor-by-connector', entry.connector);
-        settings.set_int('preferred-monitor', -2);
-    }
-    return true;
-}
-
-/**
- * Read the Hide Automatically choice from the three boolean keys in canonical
- * order: dock-fixed -> Never; else intellihide -> Overlaps; else autohide ->
- * Always; else (all false) -> Never.
- *
- * @param {{dockFixed: boolean, autohide: boolean, intellihide: boolean}} state
+ * @param {boolean} dockFixed value of dock-fixed
+ * @param {boolean} autohide value of autohide
+ * @param {boolean} intellihide value of intellihide
  * @returns {number} one of HideMode
  */
-export function readHideMode({dockFixed, autohide, intellihide}) {
+export function readHideMode(dockFixed, autohide, intellihide) {
     if (dockFixed)
         return HideMode.NEVER;
     if (intellihide)
         return HideMode.OVERLAP;
-    if (autohide)
-        return HideMode.ALWAYS;
-    return HideMode.NEVER;
+    return autohide ? HideMode.ALWAYS : HideMode.NEVER;
+}
+
+// The Show On list: these two, then the connected displays.
+export const PRIMARY_DISPLAY = 0;
+export const ALL_DISPLAYS = 1;
+const FIRST_DISPLAY = 2;
+
+/**
+ * @param {string[]} connectors of the displays in the list
+ * @param {boolean} multiMonitor value of multi-monitor
+ * @param {number} preferredMonitor value of preferred-monitor
+ * @param {string} connector value of preferred-monitor-by-connector
+ * @returns {number} index in the list; one past its end for a display that an
+ *     old setting names by its number
+ */
+export function readShowOn(connectors, multiMonitor, preferredMonitor, connector) {
+    if (multiMonitor)
+        return ALL_DISPLAYS;
+    if (preferredMonitor > 0)
+        return FIRST_DISPLAY + connectors.length;
+    const display = preferredMonitor === -2 ? connectors.indexOf(connector) : -1;
+    return display < 0 ? PRIMARY_DISPLAY : FIRST_DISPLAY + display;
 }
 
 /**
- * Map a Hide Automatically choice to the three boolean keys written together.
- *
- * @param {number} mode one of HideMode
- * @returns {{dockFixed: boolean, autohide: boolean, intellihide: boolean}|null}
+ * @param {string[]} connectors of the displays in the list
+ * @param {number} selected index in the list
+ * @returns {object | null} the settings to write; a connector only for a display
+ *     the user picked
  */
-export function hideModeToSettings(mode) {
-    switch (mode) {
-    case HideMode.NEVER:
-        return {dockFixed: true, autohide: true, intellihide: true};
-    case HideMode.OVERLAP:
-        return {dockFixed: false, autohide: true, intellihide: true};
-    case HideMode.ALWAYS:
-        return {dockFixed: false, autohide: true, intellihide: false};
-    default:
-        return null;
-    }
-}
-
-/**
- * Write all three Hide Automatically keys atomically with delay() and apply().
- *
- * @param {number} mode one of HideMode
- * @param {Function} createBatchSettings factory returning a fresh GSettings instance
- * @returns {boolean} true when applied
- */
-export function applyHideMode(mode, createBatchSettings) {
-    const values = hideModeToSettings(mode);
-    if (!values)
-        return false;
-
-    const batch = createBatchSettings();
-    batch.delay();
-    batch.set_boolean('dock-fixed', values.dockFixed);
-    batch.set_boolean('autohide', values.autohide);
-    batch.set_boolean('intellihide', values.intellihide);
-    batch.apply();
-    return true;
+export function showOnSettings(connectors, selected) {
+    if (selected === PRIMARY_DISPLAY)
+        return {'multi-monitor': false, 'preferred-monitor': 0};
+    if (selected === ALL_DISPLAYS)
+        return {'multi-monitor': true};
+    const connector = connectors[selected - FIRST_DISPLAY];
+    return connector ? {
+        'multi-monitor': false,
+        'preferred-monitor': -2,
+        'preferred-monitor-by-connector': connector,
+    } : null;
 }

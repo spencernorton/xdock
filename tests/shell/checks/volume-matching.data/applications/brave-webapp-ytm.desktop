@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=YouTube Music
+Exec=/usr/bin/true
+Icon=brave-webapp-ytm
+StartupWMClass=crx_ytm

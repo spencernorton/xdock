@@ -37,7 +37,7 @@
  * @property {number} x live floating-point start coordinate along strip (0..liveTotal)
  * @property {number} allocSize live floating-point axis size (baseSize * scale)
  * @property {number} center live floating-point center coordinate (x + allocSize / 2)
- * @property {number} offset shift from resting center under anchor alignment
+ * @property {number} offset shift from resting center in a centered row
  * @property {number} presence clamped presence in [0, 1]
  */
 
@@ -46,7 +46,7 @@
  * @property {number} restTotal resting length of strip (including active dropGap)
  * @property {number} liveTotal magnified length of strip (restTotal + growth)
  * @property {number} growth total magnification growth (liveTotal - restTotal)
- * @property {number} startOffset anchor-adjusted shift of live strip origin vs rest origin
+ * @property {number} startOffset shift of live strip origin vs rest origin
  * @property {number} pitch reference item pitch used for magnification reach
  * @property {LayoutSlotResult[]} items per-slot results in logical order
  * @property {number[]} visualOrder logical indices in physical axis order
@@ -72,7 +72,6 @@ function clamp01(value) {
  * @param {LayoutSlotInput[]} [params.slots] ordered logical slots
  * @param {number} [params.spacing] CSS spacing between adjacent visible slots (px)
  * @param {boolean} [params.rtl] true when horizontal axis runs right-to-left
- * @param {number} [params.anchor] fixed growth anchor in [0, 1] (0.5 centered)
  * @param {number} [params.maxTotal] maximum allowed total length along axis (px)
  * @param {object} [params.pointer] pointer magnification state
  * @param {number} [params.pointer.axis] pointer coordinate relative to resting strip start
@@ -81,7 +80,6 @@ function clamp01(value) {
  * @param {boolean} [params.magnify.enabled] whether magnification is enabled
  * @param {number} [params.magnify.maxScale] peak scale under pointer
  * @param {number} [params.magnify.rangeFactor] falloff reach in pitches
- * @param {number} [params.magnify.pitch] optional explicit pitch override
  * @param {object} [params.dropGap] virtual drag-insertion gap
  * @param {number} [params.dropGap.index] logical insertion index (< 0 if inactive)
  * @param {number} [params.dropGap.width] animated gap width in px (>= 0)
@@ -91,7 +89,6 @@ export function computeStripLayout({
     slots = [],
     spacing = 0,
     rtl = false,
-    anchor = 0.5,
     maxTotal = Infinity,
     pointer = {axis: NaN, influence: 0},
     magnify = {enabled: false, maxScale: 1, rangeFactor: 2.5},
@@ -99,7 +96,6 @@ export function computeStripLayout({
 } = {}) {
     const count = slots.length;
     const safeSpacing = Number.isFinite(spacing) && spacing > 0 ? spacing : 0;
-    const safeAnchor = clamp01(Number.isFinite(anchor) ? anchor : 0.5);
     const rawGapWidth = dropGap?.width ?? 0;
     const rawGapIndex = dropGap?.index ?? -1;
     const gapWidth = Number.isFinite(rawGapWidth) && rawGapWidth > 0 ? rawGapWidth : 0;
@@ -185,14 +181,9 @@ export function computeStripLayout({
     const restTotal = cursor;
 
     // Derive reference pitch for magnification falloff reach.
-    const rawPitch = magnify?.pitch ?? 0;
-    let pitch = Number.isFinite(rawPitch) && rawPitch > 0 ? rawPitch : 0;
-    if (!(pitch > 0)) {
-        if (magCount > 1 && gapWidth === 0)
-            pitch = Math.abs(lastMagCenter - firstMagCenter) / (magCount - 1);
-        else
-            pitch = firstMagSize;
-    }
+    const pitch = magCount > 1 && gapWidth === 0
+        ? Math.abs(lastMagCenter - firstMagCenter) / (magCount - 1)
+        : firstMagSize;
 
     // Step 2: raised-cosine magnification scales + headroom cap.
     const scales = new Array(count).fill(1);
@@ -236,7 +227,7 @@ export function computeStripLayout({
 
     // Step 3: walk physical visual order to produce continuous live coordinates.
     const liveTotal = restTotal + growth;
-    const startOffset = -growth * safeAnchor;
+    const startOffset = -growth / 2;
     const items = new Array(count);
 
     let liveCursor = 0;
@@ -391,26 +382,4 @@ export function resolveDropIndex({
         return -1;
 
     return logicalPos;
-}
-
-/**
- * Analytic 1D hit-test along the live strip axis.
- *
- * @param {StripLayoutResult} layout computed strip layout
- * @param {number} pointerAxis pointer coordinate in live strip space (0..liveTotal)
- * @returns {LayoutSlotResult | null} hit slot or null
- */
-export function hitTestStrip(layout, pointerAxis) {
-    if (!layout || !Number.isFinite(pointerAxis) ||
-        pointerAxis < 0 || pointerAxis > layout.liveTotal)
-        return null;
-
-    for (const idx of layout.visualOrder) {
-        const item = layout.items[idx];
-        if (!item || item.allocSize <= 0)
-            continue;
-        if (pointerAxis >= item.x && pointerAxis <= item.x + item.allocSize)
-            return item;
-    }
-    return null;
 }

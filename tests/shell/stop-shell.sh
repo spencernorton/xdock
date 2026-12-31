@@ -11,3 +11,13 @@ finish_shell() {
         *) echo "Compositor exited unexpectedly: $status" >&2; exit "$status" ;;
     esac
 }
+
+# The session's last services can still write there for a moment. That says
+# nothing about the check.
+remove_home() {
+    for _ in {1..20}; do
+        rm -rf "$1" 2>/dev/null && return
+        sleep 0.25
+    done
+    echo "Left behind: $1" >&2
+}

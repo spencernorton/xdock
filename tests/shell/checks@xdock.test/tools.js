@@ -117,10 +117,16 @@ export async function createTools() {
                 await wait(30);
             }
         },
-        async smooth(dx, dy) {
+        async smooth(dx, dy, finish = Clutter.ScrollFinishFlags.NONE) {
             pointer.notify_scroll_continuous(now(), dx, dy,
-                Clutter.ScrollSource.FINGER, Clutter.ScrollFinishFlags.NONE);
+                Clutter.ScrollSource.FINGER, finish);
             await wait(30);
+        },
+        press(keyval) {
+            keyboard.notify_keyval(now(), keyval, Clutter.KeyState.PRESSED);
+        },
+        release(keyval) {
+            keyboard.notify_keyval(now(), keyval, Clutter.KeyState.RELEASED);
         },
         // key(Clutter.KEY_Return) or key(Clutter.KEY_1, Clutter.KEY_Super_L)
         async key(keyval, ...modifiers) {

@@ -25,7 +25,7 @@ async function drag(pointer, fromX, fromY, toX, toY, wait, steps = 12) {
             // eslint-disable-next-line no-await-in-loop -- ordered pointer steps
             await wait(30);
         }
-        await wait(60);
+        await wait(250);
     } finally {
         pointer.notify_button(now(), Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
     }

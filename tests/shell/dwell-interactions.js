@@ -29,7 +29,6 @@ export async function run() {
     const settings = extension.stateObj.getSettings('org.gnome.shell.extensions.xdock');
     const values = new Map(Object.entries({
         'dock-fixed': false,
-        'manualhide': false,
         'intellihide': false,
         'autohide': true,
         'require-pressure-to-show': false,
@@ -56,9 +55,9 @@ export async function run() {
         move(x, y - 200);
         await expect(() => dock.getDockState() === State.HIDDEN, 'autohide dock did not hide');
         move(x, y);
-        await expect(() => !!dock._dockDwellTimeoutId, 'edge entry did not start dwell');
+        await expect(() => !!dock._triggers.dwellTimeoutId, 'edge entry did not start dwell');
         move(x, y - 200);
-        await expect(() => !dock._dockDwellTimeoutId, 'edge exit did not cancel dwell');
+        await expect(() => !dock._triggers.dwellTimeoutId, 'edge exit did not cancel dwell');
         await wait(450);
         if (dock.getDockState() !== State.HIDDEN)
             throw new Error('canceled dwell revealed the dock');
@@ -66,7 +65,7 @@ export async function run() {
         move(x, y);
         await expect(() => dock.getDockState() === State.SHOWN, 'holding at the edge did not reveal the dock');
         settings.set_boolean('dock-fixed', true);
-        await expect(() => !dock._dockDwellSignalId && !dock._dockDwellTimeoutId,
+        await expect(() => !dock._triggers.dwellSignalId && !dock._triggers.dwellTimeoutId,
             'fixed mode left its edge input handler attached');
         return 'edge entry, cancellation, reveal and cleanup passed';
     } finally {

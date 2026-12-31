@@ -1,5 +1,5 @@
 // monitors: 1
-// timeout: 120
+// timeout: 240
 // only: named
 // Captures deterministic PNG screenshots of the dock and launcher in fixed
 // states under both default and custom user settings, written to XDOCK_CHECK_OUT.
@@ -129,14 +129,80 @@ function applyCustomProfile(t) {
     t.settings.set_double('background-opacity', 0.14);
     t.settings.set_string('transparency-mode', 'FIXED');
     t.settings.set_boolean('custom-theme-shrink', true);
-    t.settings.set_string('running-indicator-style', 'DOTS');
+    t.settings.set_string('running-indicator-style', 'DOT');
     t.settings.set_int('dash-max-icon-size', 64);
     t.settings.set_boolean('magnify-icons', true);
     t.settings.set_double('magnify-max-scale', 1.3);
+    t.settings.set_double('magnify-range-factor', 3.0);
+    t.settings.set_double('height-fraction', 0.9);
     t.settings.set_boolean('hide-tooltip', true);
     t.settings.set_string('show-apps-action', 'launcher');
     t.settings.set_boolean('show-apps-at-top', true);
     t.settings.set_boolean('show-mounts', false);
+}
+
+const SIDES = {
+    bottom: [St.Side.BOTTOM, [0, 500, 1280, 300]],
+    left: [St.Side.LEFT, [0, 32, 420, 768]],
+    right: [St.Side.RIGHT, [860, 32, 420, 768]],
+    top: [St.Side.TOP, [0, 0, 1280, 300]],
+};
+
+// Every side with a running app, a badge and a progress bar: at rest, with the
+// pointer on an icon, on the Apps button and with an icon's menu open.
+async function captureSides(t, screenshot, bus, outDir, prefix) {
+    const client = await t.window('xdock-popup-test-00', 'Side Fixture', {width: 400, height: 300});
+    client.window.minimize();
+    for (const [name, [side, area]] of Object.entries(SIDES)) {
+        /* eslint-disable no-await-in-loop -- one state after the other */
+        t.settings.set_enum('dock-position', side);
+        await verifyDocks(t, [0], `${prefix}: ${name}`);
+        await t.move(640, 400);
+        sendLauncherUpdate(bus, PINNED_APPS[1], {
+            count: ['x', 7], 'count-visible': ['b', true],
+        });
+        sendLauncherUpdate(bus, PINNED_APPS[2], {
+            progress: ['d', 0.65], 'progress-visible': ['b', true],
+        });
+        await t.until(() => t.icon(PINNED_APPS[0])?.running &&
+            t.icon(PINNED_APPS[1])?._notificationBadge?._count === 7 &&
+            t.icon(PINNED_APPS[2])?._indicator?._indicators?.some(i => i._progressOverlayArea),
+        `${prefix}: ${name} marks`);
+        await settleFrames(t);
+        const shot = state => captureArea(
+            screenshot, outDir, `${prefix}-side-${name}-${state}.png`, ...area);
+        await shot('rest');
+
+        await t.move(...t.middle(t.icon(PINNED_APPS[1])));
+        await t.wait(450);
+        await settleFrames(t);
+        await shot('icon');
+        await t.move(...t.middle(t.dock.dash.showAppsButton));
+        await t.wait(450);
+        await settleFrames(t);
+        await shot('apps');
+        await t.move(640, 400);
+        await t.wait(400);
+        await settleFrames(t);
+
+        const icon = t.icon(PINNED_APPS[0]);
+        await t.click(...t.middle(icon), Clutter.BUTTON_SECONDARY);
+        await t.until(() => icon._menu?.isOpen, `${prefix}: ${name} menu`);
+        await t.move(640, 780);
+        await settleFrames(t);
+        await shot('menu');
+        await t.key(Clutter.KEY_Escape);
+        await t.until(() => !icon._menu?.isOpen, `${prefix}: ${name} menu to close`);
+        /* eslint-enable no-await-in-loop */
+    }
+    sendLauncherUpdate(bus, PINNED_APPS[1], {
+        count: ['x', 0], 'count-visible': ['b', false],
+    });
+    sendLauncherUpdate(bus, PINNED_APPS[2], {
+        progress: ['d', 0], 'progress-visible': ['b', false],
+    });
+    await client.close();
+    await settleFrames(t);
 }
 
 async function captureSet(t, screenshot, bus, outDir, prefix, configure) {
@@ -369,6 +435,10 @@ export async function run(t) {
 
         await captureSet(t, screenshot, bus, outDir, 'default', applyDeterministicBase);
         await captureSet(t, screenshot, bus, outDir, 'custom', applyCustomProfile);
+        applyDeterministicBase(t);
+        await captureSides(t, screenshot, bus, outDir, 'default');
+        applyCustomProfile(t);
+        await captureSides(t, screenshot, bus, outDir, 'custom');
     } finally {
         backdrop.destroy();
         if (prevClockVisible)

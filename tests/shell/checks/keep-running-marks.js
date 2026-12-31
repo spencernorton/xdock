@@ -19,7 +19,7 @@ function activeRunningClasses(icon) {
 }
 
 function getRunningIndicator(icon) {
-    return icon._indicator?._indicators?.find(ind => '_style' in ind) ?? null;
+    return icon._indicator?._indicators?.find(ind => '_area' in ind) ?? null;
 }
 
 function markVisible(icon) {
@@ -27,14 +27,6 @@ function markVisible(icon) {
     if (indicator?._area)
         return indicator._area.visible && indicator._area.opacity > 0;
     return icon._dot.visible;
-}
-
-function gpuShapeCount(icon) {
-    const indicator = getRunningIndicator(icon);
-    if (!indicator?._area)
-        return null;
-    const data = indicator._resolvePaintData(64, 64);
-    return data?.shapes?.length ?? 0;
 }
 
 async function openReadyWindow(t, appId, title, list) {
@@ -74,9 +66,6 @@ export async function run(t) {
             t.equal(activeRunningClasses(iconA), [`running${capped}`],
                 `exactly running${capped} class for ${count} window(s)`);
             t.check(markVisible(iconA), `running mark visible for ${count} window(s)`);
-            const shapes = gpuShapeCount(iconA);
-            if (shapes !== null)
-                t.equal(shapes, capped, `indicator shape count for ${count} window(s)`);
         }
 
         // Focus changes between app A and app B update the focused state and highlight.

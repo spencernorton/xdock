@@ -51,14 +51,9 @@ export class WindowPreviewMenu extends PopupMenu.PopupMenu {
 
         this._source = source;
         this._app = this._source.app;
-        const workArea = Main.layoutManager.getWorkAreaForMonitor(
-            this._source.monitorIndex);
-        const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
 
         this.actor.add_style_class_name('app-menu');
-        this.actor.set_style(
-            `max-width: ${Math.round(workArea.width / scaleFactor) - MENU_MARGINS}px; ` +
-            `max-height: ${Math.round(workArea.height / scaleFactor) - MENU_MARGINS}px;`);
+        this.fitMonitor();
         this.actor.hide();
 
         // Chain our visibility and lifecycle to that of the source
@@ -72,6 +67,15 @@ export class WindowPreviewMenu extends PopupMenu.PopupMenu {
         refinePopupMotion(this);
 
         this.connect('destroy', this._onDestroy.bind(this));
+    }
+
+    fitMonitor() {
+        const workArea = Main.layoutManager.getWorkAreaForMonitor(
+            this._source.monitorIndex);
+        const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
+        this.actor.set_style(
+            `max-width: ${Math.round(workArea.width / scaleFactor) - MENU_MARGINS}px; ` +
+            `max-height: ${Math.round(workArea.height / scaleFactor) - MENU_MARGINS}px;`);
     }
 
     _redisplay() {

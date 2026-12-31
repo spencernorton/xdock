@@ -31,7 +31,7 @@ export const DashSlideContainer = GObject.registerClass({
     Properties: {
         'monitor-index': GObject.ParamSpec.uint(
             'monitor-index', 'monitor-index', 'monitor-index',
-            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT_ONLY,
+            GObject.ParamFlags.READWRITE | GObject.ParamFlags.CONSTRUCT,
             0, GLib.MAXUINT32, 0),
         'side': GObject.ParamSpec.enum(
             'side', 'side', 'side',
@@ -46,7 +46,6 @@ export const DashSlideContainer = GObject.registerClass({
     _init(params = {}) {
         super._init(params);
 
-        this._slideoutSize = 0; // minimum size when slided out
         this._slideSpring = new DockSlideSpring(this.slideX);
         this._slideTimeline = null;
         this._slideLastTime = 0;
@@ -186,32 +185,16 @@ export const DashSlideContainer = GObject.registerClass({
 
         const availWidth = contentBox.x2 - contentBox.x1;
         let availHeight = contentBox.y2 - contentBox.y1;
-        const [, , natChildWidth, natChildHeight] =
-            this.child.get_preferred_size();
-
-        const childWidth = natChildWidth;
-        const childHeight = natChildHeight;
-
-        const childBox = new Clutter.ActorBox();
-
-        const slideoutSize = this._slideoutSize;
+        const [, , childWidth, childHeight] = this.child.get_preferred_size();
+        const childBox = new Clutter.ActorBox({x2: childWidth, y2: childHeight});
 
         if (this.side === St.Side.LEFT) {
-            childBox.x1 = (this.slideX - 1) * (childWidth - slideoutSize);
-            childBox.x2 = slideoutSize + this.slideX * (childWidth - slideoutSize);
-            childBox.y1 = 0;
-            childBox.y2 = childBox.y1 + childHeight;
-        } else if (this.side === St.Side.RIGHT || this.side === St.Side.BOTTOM) {
-            childBox.x1 = 0;
-            childBox.x2 = childWidth;
-            childBox.y1 = 0;
-            childBox.y2 = childBox.y1 + childHeight;
+            childBox.x1 = (this.slideX - 1) * childWidth;
+            childBox.x2 = this.slideX * childWidth;
         } else if (this.side === St.Side.TOP) {
             const yOffset = this.panelOffset;
-            childBox.x1 = 0;
-            childBox.x2 = childWidth;
-            childBox.y1 = (this.slideX - 1) * (childHeight - slideoutSize) + yOffset;
-            childBox.y2 = slideoutSize + this.slideX * (childHeight - slideoutSize) + yOffset;
+            childBox.y1 = (this.slideX - 1) * childHeight + yOffset;
+            childBox.y2 = this.slideX * childHeight + yOffset;
             availHeight += yOffset;
         }
 
@@ -226,32 +209,29 @@ export const DashSlideContainer = GObject.registerClass({
     }
 
     /**
-     * Just the child width taking into account the slided-out portion.
+     * Only the width that has slid in.
      *
      * @param forHeight
      */
     vfunc_get_preferred_width(forHeight) {
         let [minWidth, natWidth] = super.vfunc_get_preferred_width(forHeight || 0);
         if (this.side === St.Side.LEFT || this.side === St.Side.RIGHT) {
-            minWidth = (minWidth - this._slideoutSize) * this.slideX + this._slideoutSize;
-            natWidth = (natWidth - this._slideoutSize) * this.slideX + this._slideoutSize;
+            minWidth *= this.slideX;
+            natWidth *= this.slideX;
         }
         return [minWidth, natWidth];
     }
 
     /**
-     * Just the child height taking into account the slided-out portion.
+     * Only the height that has slid in.
      *
      * @param forWidth
      */
     vfunc_get_preferred_height(forWidth) {
         let [minHeight, natHeight] = super.vfunc_get_preferred_height(forWidth || 0);
         if (this.side === St.Side.TOP || this.side === St.Side.BOTTOM) {
-            minHeight = (minHeight - this._slideoutSize) * this.slideX + this._slideoutSize;
-            natHeight = (natHeight - this._slideoutSize) * this.slideX + this._slideoutSize;
-
-            minHeight += this.panelOffset;
-            natHeight += this.panelOffset;
+            minHeight = minHeight * this.slideX + this.panelOffset;
+            natHeight = natHeight * this.slideX + this.panelOffset;
         }
         return [minHeight, natHeight];
     }

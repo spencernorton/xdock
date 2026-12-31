@@ -8,8 +8,10 @@
 set -euo pipefail
 extension=$(realpath "$1")
 probe=$(cd "$(dirname "$0")" && pwd)/idle-frames@xdock.test
+# shellcheck source=tests/shell/stop-shell.sh
+source "$(dirname "$0")/stop-shell.sh"
 home=$(mktemp -d)
-trap 'rm -rf "$home"' EXIT
+trap 'remove_home "$home"' EXIT
 export HOME="$home" XDG_CONFIG_HOME="$home/config" XDG_DATA_HOME="$home/data" \
     XDG_CACHE_HOME="$home/cache" XDG_STATE_HOME="$home/state" \
     XDG_RUNTIME_DIR="$home/run" XDG_CURRENT_DESKTOP=GNOME GNOME_SHELL_DEV_HARNESS=1 \

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Discord
+Exec=/usr/bin/true
+Icon=discord
+StartupWMClass=discord

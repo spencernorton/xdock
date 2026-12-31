@@ -56,17 +56,9 @@ const Labels = Object.freeze({
     WINDOWS_CHANGED: Symbol('windows-changed'),
 });
 
-const GJS_SUPPORTS_FILE_IFACE_PROMISES = imports.system.version >= 17101;
+Gio._promisify(Gio.File.prototype, 'query_info_async');
+Gio._promisify(Gio.File.prototype, 'query_default_handler_async');
 
-if (GJS_SUPPORTS_FILE_IFACE_PROMISES) {
-    Gio._promisify(Gio.File.prototype, 'query_info_async');
-    Gio._promisify(Gio.File.prototype, 'query_default_handler_async');
-}
-
-
-/**
- *
- */
 function makeNautilusFileOperationsProxy() {
     const proxy = new NautilusFileOperations2ProxyInterface(
         Gio.DBus.session,
@@ -274,10 +266,6 @@ export const LocationAppInfo = GObject.registerClass({
 
         let info;
         try {
-            if (!GJS_SUPPORTS_FILE_IFACE_PROMISES) {
-                Gio._promisify(this.location.constructor.prototype,
-                    'query_info_async', 'query_info_finish');
-            }
             info = await this.location.query_info_async(
                 iconsQuery.join(','),
                 Gio.FileQueryInfoFlags.NONE,
@@ -332,12 +320,6 @@ export const LocationAppInfo = GObject.registerClass({
     async _getHandlerAppAsync(location, cancellable) {
         if (!location)
             return null;
-
-        if (!GJS_SUPPORTS_FILE_IFACE_PROMISES) {
-            Gio._promisify(location.constructor.prototype,
-                'query_default_handler_async',
-                'query_default_handler_finish');
-        }
 
         // Throws on error (NOT_MOUNTED, etc.) — callers decide fallback/caching.
         const handlerApp = await location.query_default_handler_async(
@@ -733,12 +715,12 @@ class MountableVolumeAppInfo extends LocationAppInfo {
                 return true;
 
             case RemovableAction.UNMOUNT:
-                await this.mount.unmount_with_operation(Gio.MountUnmountFlags.FORCE,
+                await this.mount.unmount_with_operation(Gio.MountUnmountFlags.NONE,
                     operation.mountOp, this.cancellable);
                 return true;
 
             case RemovableAction.EJECT:
-                await removable.eject_with_operation(Gio.MountUnmountFlags.FORCE,
+                await removable.eject_with_operation(Gio.MountUnmountFlags.NONE,
                     operation.mountOp, this.cancellable);
                 return true;
 
@@ -754,7 +736,8 @@ class MountableVolumeAppInfo extends LocationAppInfo {
                      e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_MOUNTED))
                 return true;
 
-            if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.FAILED))
+            if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.FAILED) ||
+                e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.BUSY))
                 this._notifyActionError(action, e.message);
 
             if (action === RemovableAction.MOUNT && this._isEncryptedMountError(e)) {
@@ -763,7 +746,9 @@ class MountableVolumeAppInfo extends LocationAppInfo {
                 return this.launchAction(action);
             }
 
-            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+            // GNOME Shell's own dialog has already dealt with FAILED_HANDLED.
+            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED) &&
+                !e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.FAILED_HANDLED))
                 logLocationError(`Removable ${action}`, e);
 
             return false;
@@ -1023,6 +1008,19 @@ function wrapWindowsBackedApp(shellApp) {
         },
     };
 
+    // Early, so that it also takes back half a wrapping.
+    const {destroy: defaultDestroy} = shellApp;
+    shellApp.destroy = function () {
+        /* eslint-disable no-invalid-this */
+        this._dtdData.proxyProperties.forEach(prop => delete this[prop]);
+        this._dtdData.destroy();
+        this._dtdData = undefined;
+        this.appInfo.destroy?.();
+        this.destroy = defaultDestroy;
+        defaultDestroy?.call(this);
+        /* eslint-enable no-invalid-this */
+    };
+
     shellApp._dtdData.addProxyProperties(shellApp, {
         windows: {},
         state: {},
@@ -1185,18 +1183,6 @@ function wrapWindowsBackedApp(shellApp) {
 
     m('compare', (_om, other) => Utils.shellAppCompare(shellApp, other));
 
-    const {destroy: defaultDestroy} = shellApp;
-    shellApp.destroy = function () {
-        /* eslint-disable no-invalid-this */
-        this._dtdData.proxyProperties.forEach(prop => delete this[prop]);
-        this._dtdData.destroy();
-        this._dtdData = undefined;
-        this.appInfo.destroy?.();
-        this.destroy = defaultDestroy;
-        defaultDestroy?.call(this);
-        /* eslint-enable no-invalid-this */
-    };
-
     return shellApp;
 }
 
@@ -1242,6 +1228,20 @@ function makeLocationApp(params) {
     delete params.fallbackIconName;
 
     const shellApp = new Shell.App(params);
+    try {
+        wrapLocationApp(shellApp, fallbackIconName);
+    } catch (error) {
+        shellApp.destroy?.();
+        throw error;
+    }
+    return shellApp;
+}
+
+/**
+ * @param shellApp
+ * @param fallbackIconName
+ */
+function wrapLocationApp(shellApp, fallbackIconName) {
     wrapWindowsBackedApp(shellApp);
 
     shellApp._setDtdData({
@@ -1367,8 +1367,6 @@ function makeLocationApp(params) {
         shellApp.notify('icon'));
     shellApp._signalConnections.add(global.workspaceManager,
         'workspace-switched', () => shellApp._windowsOrderChanged());
-
-    return shellApp;
 }
 
 /**
@@ -1516,8 +1514,13 @@ export class Removables {
         this._monitor = Gio.VolumeMonitor.get();
         this._cancellable = new Gio.Cancellable();
 
-        this._monitor.get_mounts().forEach(m => Removables.initMountPromises(m));
-        this._updateVolumes();
+        try {
+            this._monitor.get_mounts().forEach(m => Removables.initMountPromises(m));
+            this._updateVolumes();
+        } catch (error) {
+            this.destroy();
+            throw error;
+        }
 
         this._signalsHandler.add([
             this._monitor,
@@ -1543,7 +1546,7 @@ export class Removables {
     }
 
     destroy() {
-        this._volumeApps.forEach(a => a.destroy());
+        this._volumeApps?.forEach(a => a.destroy());
         this._volumeApps = [];
         this._cancellable.cancel();
         this._cancellable = null;
@@ -1659,11 +1662,4 @@ export function getRunningApps() {
     if (!dockManager?.fm1Client?.hasWindows)
         return EMPTY_APPS;
     return getApps().filter(a => a.state === Shell.AppState.RUNNING);
-}
-
-/**
- *
- */
-export function getStartingApps() {
-    return getApps().filter(a => a.state === Shell.AppState.STARTING);
 }

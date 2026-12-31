@@ -127,6 +127,11 @@ export async function run(t) {
     const started = GLib.get_monotonic_time();
     const monitors = createMonitorController(t);
     try {
+        // The Shell fills its app grid 20 seconds after its start, which would
+        // count as leftovers of whichever phase it falls into.
+        const {appDisplay} = Main.overview._overview.controls;
+        await t.until(() => appDisplay._orderedItems.length > 0, 'the app grid of the Shell', 40000);
+
         // Phase 1: Control run with XDock disabled.
         Main.extensionManager.disableExtension(t.extension.uuid);
         await t.until(() => t.extension.state === 2 && getDockActors().length === 0,

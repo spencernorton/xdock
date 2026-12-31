@@ -9,7 +9,6 @@ import {
 } from '../stripSprings.js';
 import {
     computeStripLayout,
-    hitTestStrip,
     resolveDropIndex
 } from '../stripLayout.js';
 import {
@@ -71,7 +70,6 @@ test('computeStripLayout computes exact magnification, headroom cap, RTL order, 
         slots,
         spacing: 4,
         rtl: false,
-        anchor: 0.5,
         maxTotal: Infinity,
         pointer: {axis: 158, influence: 1},
         magnify: {enabled: true, maxScale: 1.6, rangeFactor: 2.5},
@@ -83,10 +81,6 @@ test('computeStripLayout computes exact magnification, headroom cap, RTL order, 
     assert.ok(layout.items[1].scale > 1.1 && layout.items[1].scale < 1.6);
     assert.ok(layout.items[5].scale === 1, 'far icon stays at rest');
     assert.ok(Math.abs(layout.startOffset + layout.growth / 2) < 1e-9, 'centered anchor');
-
-    // Hit-test finds the magnified icon cleanly.
-    const hit = hitTestStrip(layout, layout.items[2].center);
-    assert.equal(hit?.id, 'app:test-2.desktop');
 
     // Headroom cap prevents overflowing maxTotal.
     const capped = computeStripLayout({
@@ -216,43 +210,6 @@ test('cancelled drag holds magnification until virtual gap closes completely', (
     assert.equal(store.holds.size, 0);
     assert.equal(store.influence.value, 1);
     assert.equal(store.needsFrame(), false);
-});
-
-test('pluggable SlotProvider integrates custom slots seamlessly into layout and magnification', () => {
-    const store = new StripStore();
-    store.registerSlotProvider({
-        id: 'test-folder-stack',
-        section: 'end',
-        getSlots: () => [{
-            id: 'custom:downloads-stack',
-            kind: SlotKind.CUSTOM,
-            favorite: false,
-            magnifiable: true,
-            restSize: 60,
-            meta: {folder: 'Downloads'},
-        }],
-    });
-
-    const desired = [
-        ...makeApps(3, 60),
-        {id: 'sep:main', kind: SlotKind.SEPARATOR, favorite: false, magnifiable: false, restSize: 5},
-        ...store.getProviderSlots('end'),
-    ];
-    store.reconcileSlots(desired, {animate: false});
-    store.setPointer(true, 220);
-    for (let i = 0; i < 60; i++)
-        store.step({dtMs: 16, magnifyDurationMs: 125, slotDurationMs: 200});
-
-    const layout = store.computeLayout({
-        spacing: 4,
-        magnifyEnabled: true,
-        maxScale: 1.6,
-        rangeFactor: 2.5,
-    });
-    const customItem = layout.items.find(i => i.id === 'custom:downloads-stack');
-    const sepItem = layout.items.find(i => i.id === 'sep:main');
-    assert.ok(customItem && customItem.scale > 1.3, 'custom slot magnifies automatically');
-    assert.equal(sepItem?.scale, 1, 'separator stays unmagnified');
 });
 
 test('CSS margins stay constant during magnification while only content size scales', () => {

@@ -204,7 +204,7 @@ export function createMonitorController(t) {
         return list;
     }
 
-    async function applyLayout(enabledConnectors, primaryConnector) {
+    async function applyLayout(enabledConnectors, primaryConnector, {scale = 1, transform = 0} = {}) {
         const state = await getState();
         const byName = new Map(state.monitors.map(m => [m.connector, m]));
         const logical = [];
@@ -212,15 +212,16 @@ export function createMonitorController(t) {
         for (const connector of enabledConnectors) {
             const mon = byName.get(connector);
             t.check(!!mon, `unknown connector ${connector}`);
+            const primary = connector === primaryConnector;
             logical.push([
                 nextX,
                 0,
-                1.0,
-                0,
-                connector === primaryConnector,
+                primary ? scale : 1.0,
+                primary ? transform : 0,
+                primary,
                 [[connector, mon.modeId, {}]],
             ]);
-            nextX += mon.width;
+            nextX += primary ? Math.round((transform % 2 ? mon.height : mon.width) / scale) : mon.width;
         }
         await dbusCall(
             DISPLAY_CONFIG_BUS,
@@ -242,11 +243,13 @@ export function createMonitorController(t) {
         );
     }
 
-    async function setPrimary(connector) {
+    // The main monitor can also get another scale, or be turned by quarters. Turn
+    // only the first monitor: Mutter crashes when one from addVirtual() is turned.
+    async function setPrimary(connector, options) {
         const state = await getState();
         const enabled = state.monitors.filter(m => m.enabled).map(m => m.connector);
         t.check(enabled.includes(connector), `cannot make disabled connector ${connector} primary`);
-        await applyLayout(enabled, connector);
+        await applyLayout(enabled, connector, options);
     }
 
     async function addVirtual({width = 1280, height = 800} = {}) {

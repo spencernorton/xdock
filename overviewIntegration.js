@@ -16,7 +16,7 @@ import {
 
 import {Extension} from './dependencies/shell/extensions/extension.js';
 import {Docking, Utils} from './imports.js';
-import {runCleanupTasks} from './lifecycle.js';
+import {runCleanupTasks, startFeature} from './lifecycle.js';
 import {OverviewMotion} from './overviewMotion.js';
 
 const {gettext: __} = Extension;
@@ -66,8 +66,12 @@ export class OverviewIntegration {
         this._methodInjections = new Utils.InjectionsHandler();
         this._vfuncInjections = new Utils.VFuncInjectionsHandler();
         this._propertyInjections = new Utils.PropertyInjectionsHandler();
-        this._motion = new OverviewMotion();
-        this._motion.inject(this._methodInjections);
+        this._motionInjections = new Utils.InjectionsHandler();
+        this._motion = startFeature('the smooth zoom of the overview', () => {
+            const motion = new OverviewMotion();
+            motion.inject(this._motionInjections);
+            return motion;
+        }, () => this._motionInjections.destroy());
     }
 
     get _overviewControls() {
@@ -390,53 +394,54 @@ export class OverviewIntegration {
                 return box;
                 /* eslint-enable no-invalid-this */
             });
+    }
+
+    prepareStartup() {
+        const manager = this._manager;
 
         if (Main.layoutManager._startingUp) {
             this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
             this._prepareStartupAnimation();
 
             if (manager.settings.disableOverviewOnStartup) {
-                try {
-                    manager._startupOverviewOverride.setTemporary(false);
-                    Main.overview._overview.controls._stateAdjustment.value =
-                        OverviewControls.ControlsState.HIDDEN;
-                } catch (error) {
-                    manager._runCleanupTasks([
-                        ['startup overview state', () => manager._restoreStartupOverview()],
-                    ]);
-                    throw error;
-                }
+                manager.skipStartupOverview();
+                this._overviewControls._stateAdjustment.value =
+                    OverviewControls.ControlsState.HIDDEN;
             } else {
-                manager._restoreStartupOverview();
+                manager.restoreStartupOverview();
             }
 
             this._signalsHandler.addWithLabel(Labels.STARTUP_ANIMATION,
                 Main.layoutManager, 'startup-complete', () => {
-                    manager._runCleanupTasks([
-                        ['startup animation signal', () =>
-                            this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION)],
-                        ['startup overview state', () => manager._restoreStartupOverview()],
-                        ['startup animation', () => this._runStartupAnimation()],
-                    ]);
+                    manager.restoreStartupOverview();
+                    this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
+                    this._runStartupAnimation();
                 });
         } else {
             this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
-            manager._restoreStartupOverview();
+            manager.restoreStartupOverview();
         }
     }
 
-    restoreDash(bestEffort = false) {
+    // The docks are there without the animation as well.
+    skipStartup() {
+        this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
+        this._manager.restoreStartupOverview();
+        for (const {dash} of Docking.DockManager.allDocks)
+            dash.set({opacity: 255, translation_x: 0, translation_y: 0});
+    }
+
+    restoreDash() {
+        this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
         if (!this._prepared)
             return [];
 
         this._prepared = false;
         const oldDash = this._oldDash;
 
-        const errors = runCleanupTasks([
+        return runCleanupTasks([
             ['old Dash signals', () =>
                 this._signalsHandler?.removeWithLabel(Labels.OLD_DASH_CHANGES)],
-            ['startup animation signal', () =>
-                this._signalsHandler?.removeWithLabel(Labels.STARTUP_ANIMATION)],
             ['main Dash method injections', () =>
                 this._methodInjections?.removeWithLabel(Labels.MAIN_DASH)],
             ['main Dash vfunc injections', () =>
@@ -462,12 +467,6 @@ export class OverviewIntegration {
                     oldDash._maxHeight = -1;
             }],
         ], (error, operation) => logError(error, `XDock cleanup: ${operation}`));
-
-        if (!bestEffort && errors.length) {
-            this._prepared = true;
-            throw errors[0].error;
-        }
-        return errors;
     }
 
     overrideAppMenus() {
@@ -486,22 +485,14 @@ export class OverviewIntegration {
     }
 
     destroy() {
-        const errors = runCleanupTasks([
+        return runCleanupTasks([
             ['overview zoom', () => this._motion?.destroy()],
-            ['stock Dash restoration', () => this.restoreDash(true)],
+            ['overview zoom injections', () => this._motionInjections.destroy()],
+            ['stock Dash restoration', () => this.restoreDash()],
             ['overview signals', () => this._signalsHandler?.destroy()],
             ['overview method injections', () => this._methodInjections?.destroy()],
             ['overview vfunc injections', () => this._vfuncInjections?.destroy()],
             ['overview property injections', () => this._propertyInjections?.destroy()],
         ], (error, operation) => logError(error, `Destroying overview integration ${operation}`));
-
-        this._motion = null;
-        this._oldDash = null;
-        this._signalsHandler = null;
-        this._methodInjections = null;
-        this._vfuncInjections = null;
-        this._propertyInjections = null;
-        this._manager = null;
-        return errors;
     }
 }
