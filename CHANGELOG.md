@@ -4,11 +4,20 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+- As you move along the dock, each magnified icon now updates just once per frame.
 - The launcher opens on Home, with your pinned and your recent apps, and shows the name under every icon.
+- A key of your choice opens and closes the launcher, on the monitor under the pointer. It is off until you set one, in Settings under Keyboard, View and Customize Shortcuts, where the package lists it.
+- Hold Super for half a second and the icons show their numbers. Letting go hides them, and the overview stays closed.
+- Scrolling over an icon changes the volume of that app and shows the new level. Sideways and stray scrolling do nothing, and neither does an app without sound. It can cycle through the windows of the app instead, or do nothing.
+- An app that keeps running without a window has a small, faint dot, and its menu can stop it.
 - Search finds the app you mean first. It uses GNOME's own search, then puts names before keywords, and forgives typing mistakes. It also finds actions such as Lock Screen, pages of Settings, and the answer to a sum. Apps never wait for those, and a late answer never changes what Enter opens.
 - Typing always reaches the search field, New Window closes the launcher, and an app that cannot open a second window no longer offers it.
 - Super and a number starts the app you see at that place, on the dock under the pointer. GNOME Shell has shortcuts with the same keys, and until now either one could answer.
 - A dock that cannot be built is tried again a second later instead of staying away until something else changes. That also covers a fault late in its start, and an old dock that cannot be taken down no longer stays on the screen beside the new one.
+- A GNOME update that breaks one part of XDock turns off that part alone, such as the launcher, the counters or the blur. The dock and its icons keep working, and the log names what is missing.
+- The dock stays when monitors are plugged in or taken away, or change their size or scale. It moves to its new place at once, where it used to be built anew each time.
+- Unmounting or ejecting a disk from the dock no longer forces it. A disk that a program still uses stays, and GNOME Shell names the program. Until now the disk went out of sight while the program could still be writing to it.
+- Locking the screen no longer leaves the previous dock behind in memory.
 - One setting decides how the dock hides. Two switches that were both off used to hide it for good.
 - XDock switches Ubuntu's own dock off, once, when it first starts beside it, and on again when you switch XDock off. If both run because you want them to, neither squeezes the other.
 - "Isolate workspaces" works.
@@ -20,6 +29,9 @@ All notable changes to XDock are documented here.
 - Other extensions can ask where the docks are and show one, see `docs/interface.md`.
 - Turning the dock off no longer undoes a change that another extension made to the same GNOME Shell function while the dock was on.
 - Keep the Apps launcher smooth while resizing: coalesce pointer motion to one layout pass per frame, size the results container without re-cascading styles across app tiles, and reflow grid columns in place without detaching buttons.
+- Fewer options, chosen by what people use. These are gone: every look of the running mark except the theme's own and the dot, the backlit and glossy icons, the switch to the built-in theme, straight corners, the panel that spans the whole edge, an opacity that changes with the windows nearby, separate actions for a click with Shift, scrolling to change the workspace, and the spread of an app's windows on click. Settings that stay keep their values.
+- The preferences window is one short page. On NorviOS the Dock page in Settings has the everyday ones.
+- About 5,000 lines of old code are gone, and the stylesheet is 15 KB instead of 85.
 - The package recommends `norvi-archive-keyring`, names NorviTech as its maintainer and links the repository under its current address.
 
 ## 2.9.0 — 2026-12-12

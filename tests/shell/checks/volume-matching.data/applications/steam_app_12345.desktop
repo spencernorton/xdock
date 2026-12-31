@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Hades
+Exec=/usr/bin/true
+Icon=steam_icon_12345
+StartupWMClass=steam_app_12345

@@ -94,13 +94,13 @@ export async function run(t) {
 
     // Unlocking enables the extension anew. A fault there is no other case.
     const {uuid} = t.extension;
-    const {ctrlAltTabManager} = Main;
-    const {addGroup} = ctrlAltTabManager;
+    const {layoutManager} = Main;
+    const {addChrome} = layoutManager;
     Main.extensionManager.disableExtension(uuid);
     await t.until(() => !t.manager, 'XDock to go');
-    ctrlAltTabManager.addGroup = function () {
-        delete ctrlAltTabManager.addGroup;
-        t.equal(this.addGroup, addGroup, 'the fault is over');
+    layoutManager.addChrome = function () {
+        delete layoutManager.addChrome;
+        t.equal(this.addChrome, addChrome, 'the fault is over');
         throw new Error('creation fault');
     };
     Main.extensionManager.enableExtension(uuid);

@@ -3,7 +3,6 @@ import {
     GLib,
     Gio,
     GObject,
-    Meta,
     Shell,
     St,
 } from './dependencies/gi.js';
@@ -28,10 +27,6 @@ const GENERIC_KEY = Symbol('generic');
  * abstract class
  */
 const BasicHandler = class XDockBasicHandler {
-    static get genericKey() {
-        return GENERIC_KEY;
-    }
-
     constructor(parentObject) {
         this._storage = Object.create(null);
 
@@ -71,16 +66,6 @@ const BasicHandler = class XDockBasicHandler {
         ], (error, operation) => logError(error, `Destroying ${operation}`));
     }
 
-    block() {
-        Object.getOwnPropertySymbols(this._storage).forEach(label =>
-            this.blockWithLabel(label));
-    }
-
-    unblock() {
-        Object.getOwnPropertySymbols(this._storage).forEach(label =>
-            this.unblockWithLabel(label));
-    }
-
     addWithLabel(label, ...args) {
         if (typeof label !== 'symbol')
             throw new Error(`Invalid label ${label}, must be a symbol`);
@@ -99,8 +84,13 @@ const BasicHandler = class XDockBasicHandler {
             const item = this._storage[label];
             try {
                 item.push(this._create(...argArray));
-            } catch (e) {
-                logError(e);
+            } catch (error) {
+                // A signal that is gone only stays silent. Half a set of
+                // changed functions can be worse than none, so whoever wants
+                // them has to hear of it and take back the others.
+                if (!(this instanceof GlobalSignalsHandler))
+                    throw error;
+                logError(error);
             }
         }
     }
@@ -152,16 +142,6 @@ const BasicHandler = class XDockBasicHandler {
         (this._storage[label] || []).forEach(item => this._unblock(item));
     }
 
-    _removeByItem(item) {
-        Object.getOwnPropertySymbols(this._storage).forEach(label =>
-            (this._storage[label] = this._storage[label].filter(it => {
-                if (!this._itemsEqual(it, item))
-                    return true;
-                this._remove(item);
-                return false;
-            })));
-    }
-
     // Virtual methods to be implemented by subclass
 
     /**
@@ -200,16 +180,6 @@ const BasicHandler = class XDockBasicHandler {
      */
     _unblock(_item) {
         throw new GObject.NotImplementedError(`_unblock in ${this.constructor.name}`);
-    }
-
-    _itemsEqual(itemA, itemB) {
-        if (itemA === itemB)
-            return true;
-
-        if (itemA.length !== itemB.length)
-            return false;
-
-        return itemA.every((_, idx) => itemA[idx] === itemB[idx]);
     }
 };
 
@@ -282,118 +252,6 @@ export class GlobalSignalsHandler extends BasicHandler {
 }
 
 /**
- * Color manipulation utilities
- */
-export class ColorUtils {
-    // Darken or brigthen color by a fraction dlum
-    // Each rgb value is modified by the same fraction.
-    // Return "#rrggbb" string
-    static ColorLuminance(r, g, b, dlum) {
-        let rgbString = '#';
-
-        rgbString += ColorUtils._decimalToHex(Math.round(Math.min(Math.max(r * (1 + dlum), 0), 255)), 2);
-        rgbString += ColorUtils._decimalToHex(Math.round(Math.min(Math.max(g * (1 + dlum), 0), 255)), 2);
-        rgbString += ColorUtils._decimalToHex(Math.round(Math.min(Math.max(b * (1 + dlum), 0), 255)), 2);
-
-        return rgbString;
-    }
-
-    // Convert decimal to an hexadecimal string adding the desired padding
-    static _decimalToHex(d, padding) {
-        let hex = d.toString(16);
-        while (hex.length < padding)
-            hex = `0${hex}`;
-        return hex;
-    }
-
-    // Convert hsv ([0-1, 0-1, 0-1]) to rgb ([0-255, 0-255, 0-255]).
-    // Following algorithm in https://en.wikipedia.org/wiki/HSL_and_HSV
-    // here with h = [0,1] instead of [0, 360]
-    // Accept either (h,s,v) independently or  {h:h, s:s, v:v} object.
-    // Return {r:r, g:g, b:b} object.
-    static HSVtoRGB(h, s, v) {
-        if (arguments.length === 1)
-            ({s, v, h} = h);
-
-        let r, g, b;
-        const c = v * s;
-        const h1 = h * 6;
-        const x = c * (1 - Math.abs(h1 % 2 - 1));
-        const m = v - c;
-
-        if (h1 <= 1) {
-            r = c + m;
-            g = x + m;
-            b = m;
-        } else if (h1 <= 2) {
-            r = x + m;
-            g = c + m;
-            b = m;
-        } else if (h1 <= 3) {
-            r = m;
-            g = c + m;
-            b = x + m;
-        } else if (h1 <= 4) {
-            r = m;
-            g = x + m;
-            b = c + m;
-        } else if (h1 <= 5) {
-            r = x + m;
-            g = m;
-            b = c + m;
-        } else {
-            r = c + m;
-            g = m;
-            b = x + m;
-        }
-
-        return {
-            r: Math.round(r * 255),
-            g: Math.round(g * 255),
-            b: Math.round(b * 255),
-        };
-    }
-
-    // Convert rgb ([0-255, 0-255, 0-255]) to hsv ([0-1, 0-1, 0-1]).
-    // Following algorithm in https://en.wikipedia.org/wiki/HSL_and_HSV
-    // here with h = [0,1] instead of [0, 360]
-    // Accept either (r,g,b) independently or {r:r, g:g, b:b} object.
-    // Return {h:h, s:s, v:v} object.
-    static RGBtoHSV(r, g, b) {
-        if (arguments.length === 1)
-            ({r, g, b} = r);
-
-        let h, s;
-
-        const M = Math.max(r, g, b);
-        const m = Math.min(r, g, b);
-        const c = M - m;
-
-        if (c === 0)
-            h = 0;
-        else if (M === r)
-            h = ((g - b) / c) % 6;
-        else if (M === g)
-            h = (b - r) / c + 2;
-        else
-            h = (r - g) / c + 4;
-
-        h /= 6;
-        const v = M / 255;
-        if (M !== 0)
-            s = c / M;
-        else
-            s = 0;
-
-        return {
-            h,
-            s,
-            v,
-        };
-    }
-}
-
-/**
  * Manage function injection: both instances and prototype can be overridden
  * and restored
  */
@@ -446,7 +304,7 @@ export class InjectionsHandler extends BasicHandler {
         const original = object[name];
 
         if (!(original instanceof Function))
-            throw new Error(`Function ${name}() is not available for ${object}`);
+            throw new Error(`${object.constructor?.name} has no function ${name}()`);
 
         const injection = {active: true, inherited: !Object.hasOwn(object, name)};
         injection.replacement = function (...args) {
@@ -476,29 +334,55 @@ export class InjectionsHandler extends BasicHandler {
  * Manage vfunction injection: both instances and prototype can be overridden
  * and restored
  */
+// GJS keeps every function that was ever hooked into a virtual function, with
+// everything the function can reach. So each place has one function for good,
+// which knows nothing itself and asks its slot what to do.
+const vfuncSlots = new WeakMap();
+
+function getVFuncSlot(prototype, name) {
+    if (!vfuncSlots.has(prototype))
+        vfuncSlots.set(prototype, new Map());
+    const slots = vfuncSlots.get(prototype);
+    if (!slots.has(name)) {
+        const slot = {injected: null, original: null};
+        /* eslint-disable no-invalid-this */
+        slot.callInjected = function (...args) {
+            return (slot.injected ?? slot.original).call(this, ...args);
+        };
+        slot.callOriginal = function (...args) {
+            return slot.original.call(this, ...args);
+        };
+        /* eslint-enable no-invalid-this */
+        slots.set(name, slot);
+    }
+    return slots.get(name);
+}
+
 export class VFuncInjectionsHandler extends BasicHandler {
     _create(prototype, name, injectedFunction) {
         const original = prototype[`vfunc_${name}`];
         if (!(original instanceof Function))
-            throw new Error(`Virtual function ${name} is not available for ${prototype}`);
-        this._replaceVFunc(prototype, name, injectedFunction);
+            throw new Error(`${prototype.constructor?.name} has no virtual function ${name}`);
+        const slot = getVFuncSlot(prototype, name);
+        slot.original = original;
+        slot.injected = injectedFunction;
+        this._replaceVFunc(prototype, name, slot.callInjected);
         return [prototype, name];
     }
 
     _remove(item) {
         const [prototype, name] = item;
-        const originalVFunc = prototype[`vfunc_${name}`];
+        const slot = getVFuncSlot(prototype, name);
+        slot.original = prototype[`vfunc_${name}`];
+        slot.injected = null;
         try {
             // This may fail if trying to reset to a never-overridden vfunc
             // as gjs doesn't consider it a function, even if it's true that
-            // originalVFunc instanceof Function.
-            this._replaceVFunc(prototype, name, originalVFunc);
+            // slot.original instanceof Function.
+            this._replaceVFunc(prototype, name, slot.original);
         } catch {
             try {
-                this._replaceVFunc(prototype, name, function (...args) {
-                    // eslint-disable-next-line no-invalid-this
-                    return originalVFunc.call(this, ...args);
-                });
+                this._replaceVFunc(prototype, name, slot.callOriginal);
             } catch (e) {
                 logError(e, `Removing vfunc_${name}`);
             }
@@ -525,7 +409,7 @@ export class PropertyInjectionsHandler extends BasicHandler {
 
     _create(instance, name, injectedPropertyDescriptor) {
         if (!this._params?.allowNewProperty && !(name in instance))
-            throw new Error(`Object ${instance} has no '${name}' property`);
+            throw new Error(`${instance.constructor?.name} has no property '${name}'`);
 
         const {prototype} = instance.constructor;
         const originalPropertyDescriptor = Object.getOwnPropertyDescriptor(prototype, name) ??
@@ -567,50 +451,6 @@ export function getPosition() {
             return St.Side.LEFT;
     }
     return position;
-}
-
-/**
- * @param cr
- * @param x
- * @param y
- * @param width
- * @param height
- * @param isRoundLeft
- * @param isRoundRight
- * @param stroke
- * @param fill
- */
-export function drawRoundedLine(cr, x, y, width, height, isRoundLeft, isRoundRight, stroke, fill) {
-    if (height > width) {
-        y += Math.floor((height - width) / 2.0);
-        height = width;
-    }
-
-    height = 2.0 * Math.floor(height / 2.0);
-
-    const leftRadius = isRoundLeft ? height / 2.0 : 0.0;
-    const rightRadius = isRoundRight ? height / 2.0 : 0.0;
-
-    cr.moveTo(x + width - rightRadius, y);
-    cr.lineTo(x + leftRadius, y);
-    if (isRoundLeft)
-        cr.arcNegative(x + leftRadius, y + leftRadius, leftRadius, -Math.PI / 2, Math.PI / 2);
-    else
-        cr.lineTo(x, y + height);
-    cr.lineTo(x + width - rightRadius, y + height);
-    if (isRoundRight)
-        cr.arcNegative(x + width - rightRadius, y + rightRadius, rightRadius, Math.PI / 2, -Math.PI / 2);
-    else
-        cr.lineTo(x + width, y);
-    cr.closePath();
-
-    if (fill) {
-        cr.setSource(fill);
-        cr.fillPreserve();
-    }
-    if (stroke)
-        cr.setSource(stroke);
-    cr.stroke();
 }
 
 /**
@@ -779,70 +619,16 @@ class CancellableChild extends Gio.Cancellable {
     }
 });
 
-/**
- *
- */
 export function getMonitorManager() {
-    return global.backend.get_monitor_manager?.() ?? Meta.MonitorManager.get();
+    return global.backend.get_monitor_manager();
 }
 
-/**
- * @param laterType
- * @param callback
- */
 export function laterAdd(laterType, callback) {
-    return global.compositor?.get_laters?.().add(laterType, callback) ??
-        Meta.later_add(laterType, callback);
+    return global.compositor.get_laters().add(laterType, callback);
 }
 
-/**
- * @param id
- */
 export function laterRemove(id) {
-    if (global.compositor?.get_laters)
-        global.compositor?.get_laters().remove(id);
-    else
-        Meta.later_remove(id);
-}
-
-/**
- * Up to Gnome Shell 45, the Cairo Context object didn't export the
- * `setSourceColor()` method, so Clutter included a function call for
- * that, written in C. In Gnome Shell 46, the method was finally exported,
- * so that function was removed.
- *
- * This function is, thus, required for Gnome Shell 45 compatibility.
- *
- * @param {*} cr A cairo context
- * @param {*} sourceColor The new color for source
- */
-export function cairoSetSourceColor(cr, sourceColor) {
-    if (Clutter.cairo_set_source_color)
-        Clutter.cairo_set_source_color(cr, sourceColor);
-    else
-        cr.setSourceColor(sourceColor);
-}
-
-/**
- * Specifies if the system supports extended barriers. This function
- * is required for Gnome Shell 45 compatibility, which used
- * `global.display.supports_extended_barriers`. Gnome Shell 46 moved
- * that into global.backend.capabilities.
- *
- * @returns True if the system supports extended barriers.
- */
-export function supportsExtendedBarriers() {
-    if (global.display.supports_extended_barriers)
-        return global.display.supports_extended_barriers();
-    return !!(global.backend.capabilities & Meta.BackendCapabilities.BARRIERS);
-}
-
-export function addActor(element, actor) {
-    if (element.add_actor)
-        element.add_actor(actor);
-    else
-        element.add_child(actor);
+    global.compositor.get_laters().remove(id);
 }
 
 export const clamp = (v, m, M) => Math.min(Math.max(v, m), M);
-export const clampDouble = v => clamp(v, 0, 1);

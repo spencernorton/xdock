@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Spotify
+Exec=/usr/bin/true
+Icon=spotify-client
+StartupWMClass=Spotify

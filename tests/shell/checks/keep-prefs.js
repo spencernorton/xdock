@@ -1,5 +1,5 @@
 // timeout: 60
-// Preferences window opens cleanly in GJS on the headless Wayland session.
+// Preferences window opens cleanly in GJS, and its rows write their settings, on the headless Wayland session.
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 

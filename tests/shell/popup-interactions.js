@@ -220,13 +220,13 @@ export async function run() {
             await wait(40);
         }
         check(!!dockIcons[0]._dragging, 'dock icon drag must start');
-        check(!!dash._dragPlaceholder, 'drag over the dock must show a placeholder');
+        check(dash._store.dropGapIndex >= 0, 'drag over the dock must show a placeholder');
         // Shell's placeholder includes the source icon. Removing that icon
         // shifts a later drop slot left by one; the live layout can put the
         // placeholder before or after the target icon's center.
         const before = global.settings.get_strv('favorite-apps');
         const originalIndex = before.indexOf(draggedId);
-        const dropIndex = dash._dragPlaceholderPos - (originalIndex < dash._dragPlaceholderPos ? 1 : 0);
+        const dropIndex = dash._store.dropGapIndex - (originalIndex < dash._store.dropGapIndex ? 1 : 0);
         check(dropIndex !== originalIndex, 'the reorder gesture must target a different slot');
         const expectedOrder = before.filter(id => id !== draggedId);
         expectedOrder.splice(dropIndex, 0, draggedId);

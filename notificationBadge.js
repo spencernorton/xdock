@@ -103,9 +103,8 @@ export class NotificationBadge {
         this._host = new St.Widget({layout_manager: new Clutter.BinLayout()});
         this._host.add_child(this._pill);
         this._overlay = new BadgeOverlay(this._source.icon._iconBin, this._host);
-        this._host.connect('notify::allocation', () => this.syncFloating());
         this._source._iconContainer.add_child(this._overlay);
-        this.syncFloating();
+        this.setFloating(!!this._source._floatLayer?.visible);
     }
 
     _setCount(count, animate, style) {
@@ -222,12 +221,11 @@ export class NotificationBadge {
         });
     }
 
-    syncFloating() {
+    // Add the copy before layout so it has a size on its first paint.
+    setFloating(floating) {
         if (!this._overlay)
             return;
 
-        const {_floatLayer: layer, _floatClone: icon} = this._source;
-        const floating = !!layer?.visible;
         this._overlay.opacity = floating ? 0 : 255;
         if (!floating) {
             this._floatBadge?.hide();
@@ -236,16 +234,25 @@ export class NotificationBadge {
         if (!this._floatBadge) {
             this._floatBadge = new Clutter.Clone({source: this._host});
             this._floatBadge.connect('destroy', () => (this._floatBadge = null));
-            layer.add_child(this._floatBadge);
+            this._source._floatLayer.add_child(this._floatBadge);
         }
+        this._floatBadge.show();
+    }
+
+    syncFloating() {
+        if (!this._floatBadge)
+            return;
+
+        const icon = this._source._floatClone;
         const iconBin = this._source.icon._iconBin;
         const [px, py] = icon.get_pivot_point();
         const left = icon.translation_x + iconBin.width * px * (1 - icon.scale_x);
         const top = icon.translation_y + iconBin.height * py * (1 - icon.scale_y);
         const rtl = this._overlay.get_text_direction() === Clutter.TextDirection.RTL;
         const x = rtl ? left : left + iconBin.width * icon.scale_x - this._host.width;
-        this._floatBadge.set_translation(x, top, 0);
-        this._floatBadge.show();
+        if (this._floatBadge.translation_x !== Math.fround(x) ||
+            this._floatBadge.translation_y !== Math.fround(top))
+            this._floatBadge.set_translation(x, top, 0);
     }
 
     _removeBadge() {

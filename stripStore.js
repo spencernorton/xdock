@@ -13,11 +13,11 @@ import {
 } from './stripLayout.js';
 
 /**
- * Single reactive state store & pluggable slot registry for the dock strip.
+ * Single reactive state store for the dock strip.
  *
  * Owns:
- * - Ordered typed slots (`app`, `separator`, `location`, `custom` via providers)
- *   with continuous spring `presence` (enter/exit)
+ * - Ordered typed slots (`app`, `separator`, `location`) with continuous
+ *   spring `presence` (enter/exit)
  * - Discriminated-union drag state machine (`idle | dragging | landing | settling`)
  *   with a virtual `dropGap` spring (zero fake placeholder actors)
  * - Magnification pointer + influence springs + freeze/hold tokens
@@ -29,7 +29,6 @@ export const SlotKind = Object.freeze({
     APP: 'app',
     SEPARATOR: 'separator',
     LOCATION: 'location',
-    CUSTOM: 'custom',
 });
 
 /**
@@ -70,13 +69,6 @@ export const SlotKind = Object.freeze({
  *   | {kind: 'settling'}} DragState
  */
 
-/**
- * @typedef {object} SlotProvider
- * @property {string} id provider id
- * @property {'before-favorites'|'after-favorites'|'end'} [section] insertion zone
- * @property {() => StripSlotDescriptor[]} getSlots returns current slot descriptors
- */
-
 const PRESENCE_EPSILON_POS = 0.002;
 const PRESENCE_EPSILON_VEL = 0.02;
 const GAP_EPSILON_POS = 0.5;
@@ -92,8 +84,6 @@ export class StripStore {
         this.slots = [];
         /** @type {Map<string, StripSlot>} */
         this._byId = new Map();
-        /** @type {SlotProvider[]} */
-        this._providers = [];
 
         /** @type {DragState} */
         this.drag = {kind: 'idle'};
@@ -117,42 +107,6 @@ export class StripStore {
         this.holds = new Set();
         /** @type {string | null} */
         this._landingAppId = null;
-    }
-
-    /**
-     * Register an extensible slot provider (e.g. folders, widgets, locations).
-     *
-     * @param {SlotProvider} provider slot provider descriptor
-     */
-    registerSlotProvider(provider) {
-        this.unregisterSlotProvider(provider.id);
-        this._providers.push(provider);
-    }
-
-    /**
-     * Remove a previously registered slot provider.
-     *
-     * @param {string} providerId provider identifier
-     */
-    unregisterSlotProvider(providerId) {
-        const idx = this._providers.findIndex(p => p.id === providerId);
-        if (idx >= 0)
-            this._providers.splice(idx, 1);
-    }
-
-    /**
-     * Collect descriptors from registered providers for a section.
-     *
-     * @param {'before-favorites'|'after-favorites'|'end'} section section key
-     * @returns {StripSlotDescriptor[]}
-     */
-    getProviderSlots(section) {
-        const result = [];
-        for (const provider of this._providers) {
-            if ((provider.section ?? 'end') === section)
-                result.push(...provider.getSlots());
-        }
-        return result;
     }
 
     /**
@@ -606,29 +560,24 @@ export class StripStore {
      * @param {object} config layout options
      * @param {number} [config.spacing] CSS inter-item spacing
      * @param {boolean} [config.rtl] horizontal RTL flag
-     * @param {number} [config.anchor] growth anchor in [0, 1]
      * @param {number} [config.maxTotal] max total length along axis
      * @param {boolean} [config.magnifyEnabled] whether magnification is enabled
      * @param {number} [config.maxScale] max magnification scale
      * @param {number} [config.rangeFactor] magnification reach factor
-     * @param {number} [config.pitch] explicit pitch override
      * @returns {StripLayoutResult}
      */
     computeLayout({
         spacing = 0,
         rtl = false,
-        anchor = 0.5,
         maxTotal = Infinity,
         magnifyEnabled = false,
         maxScale = 1,
         rangeFactor = 2.5,
-        pitch = 0,
     } = {}) {
         return computeStripLayout({
             slots: this.slots,
             spacing,
             rtl,
-            anchor,
             maxTotal,
             pointer: {
                 axis: this.pointerAxis.value,
@@ -638,7 +587,6 @@ export class StripStore {
                 enabled: magnifyEnabled,
                 maxScale,
                 rangeFactor,
-                pitch,
             },
             dropGap: {
                 index: this.dropGapIndex,

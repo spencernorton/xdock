@@ -127,7 +127,12 @@ export class DockBlur {
             keys.push('dock-blur', 'dock-blur-sigma', 'dock-blur-brightness');
         this._settingsIds = keys.map(key =>
             settings.connect(`changed::${key}`, () => this._update()));
-        this._update();
+        try {
+            this._update();
+        } catch (error) {
+            this.destroy();
+            throw error;
+        }
     }
 
     _isLiveGlassMode() {
@@ -150,14 +155,14 @@ export class DockBlur {
             this._detachPillGlass();
 
         this._syncStyleWatcher();
-        this._sync();
+        this.sync();
     }
 
     _syncStyleWatcher() {
         const background = this._dash._background;
         const needWatcher = Boolean(this._effect || this._pillEffect);
         if (needWatcher && !this._styleId) {
-            this._styleId = background.connect('style-changed', () => this._sync());
+            this._styleId = background.connect('style-changed', () => this.sync());
         } else if (!needWatcher && this._styleId) {
             background.disconnect(this._styleId);
             this._styleId = 0;
@@ -170,11 +175,12 @@ export class DockBlur {
         const {_background: background, _dashContainer: icons} = this._dash;
         const effect = new Blur.BlurEffect({mode: Blur.BlurMode.BACKGROUND});
         this._redraw = new WholeSurfaceRedraw({source: icons});
+        // What can fail comes first, before anything is changed for it.
+        background.add_effect_with_name(EFFECT_NAME, effect);
+        this._effect = effect;
         this._redirects = [this._dash.offscreen_redirect, icons.offscreen_redirect];
         this._dash.offscreen_redirect = Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY;
         icons.offscreen_redirect = Clutter.OffscreenRedirect.ALWAYS;
-        background.add_effect_with_name(EFFECT_NAME, effect);
-        this._effect = effect;
         this._dash.add_child(this._redraw);
         this._mappedId = background.connect('notify::mapped', () => {
             if (!background.mapped && typeof this._effect?.release_targets === 'function')
@@ -201,10 +207,10 @@ export class DockBlur {
             return;
         const {_background: background} = this._dash;
         const pillEffect = new DockPillGlassEffect();
-        this._savedClip = background.clip_to_allocation;
-        background.clip_to_allocation = false;
         background.add_effect_with_name(PILL_GLASS_EFFECT_NAME, pillEffect);
         this._pillEffect = pillEffect;
+        this._savedClip = background.clip_to_allocation;
+        background.clip_to_allocation = false;
     }
 
     _detachPillGlass() {
@@ -218,7 +224,7 @@ export class DockBlur {
         this._pillEffect = null;
     }
 
-    _sync() {
+    sync() {
         const background = this._dash._background;
         // A theme node exists only on the stage; style-changed follows there.
         if ((!this._effect && !this._pillEffect) || !background.get_stage())

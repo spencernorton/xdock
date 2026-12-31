@@ -82,7 +82,6 @@ async function checkStationaryMagnification(manager, settings, app, script) {
     const previousAnimations = global.force_animations;
     const dockSettings = {
         'dock-fixed': new GLib.Variant('b', true),
-        manualhide: new GLib.Variant('b', false),
         'icon-size-fixed': new GLib.Variant('b', false),
         'show-favorites': new GLib.Variant('b', true),
         'show-running': new GLib.Variant('b', true),
@@ -235,7 +234,7 @@ async function overview(show) {
 // Reuse the live Wayland window from this fixture. It must be followed
 // exactly once in intelligent hide mode and left alone in fixed mode.
 async function checkIntellihide(settings, intellihide, actor) {
-    const keys = ['dock-fixed', 'manualhide', 'intellihide'];
+    const keys = ['dock-fixed', 'intellihide'];
     const previous = keys.map(key => settings.get_boolean(key));
     const expectInactive = mode => {
         if (intellihide._isEnabled || intellihide._trackedWindows.size ||
@@ -243,7 +242,6 @@ async function checkIntellihide(settings, intellihide, actor) {
             throw new Error(`window overlap tracking was active in ${mode}`);
     };
     try {
-        settings.set_boolean('manualhide', false);
         settings.set_boolean('dock-fixed', true);
         settings.set_boolean('intellihide', true);
         await overview(true);

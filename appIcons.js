@@ -49,6 +49,7 @@ import {
     triggerLaunchBounce,
 } from './iconMotion.js';
 import {refinePopupMotion} from './popupMenuMotion.js';
+import {handleIconScroll, trackIconHover} from './appVolume.js';
 
 // Use __ () and N__() for the extension gettext domain, and reuse
 // the shell domain with the default _() and N_()
@@ -69,20 +70,16 @@ const clickAction = Object.freeze({
     MINIMIZE: 1,
     LAUNCH: 2,
     CYCLE_WINDOWS: 3,
-    MINIMIZE_OR_OVERVIEW: 4,
     PREVIEWS: 5,
     MINIMIZE_OR_PREVIEWS: 6,
     FOCUS_OR_PREVIEWS: 7,
-    FOCUS_OR_APP_SPREAD: 8,
     FOCUS_MINIMIZE_OR_PREVIEWS: 9,
-    FOCUS_MINIMIZE_OR_APP_SPREAD: 10,
-    QUIT: 11,
 });
 
 const scrollAction = Object.freeze({
     DO_NOTHING: 0,
     CYCLE_WINDOWS: 1,
-    SWITCH_WORKSPACE: 2,
+    CHANGE_VOLUME: 3,
 });
 
 // module "Dash" did not export DASH_ITEM_LABEL_SHOW_TIME, so let's define it.
@@ -230,8 +227,6 @@ export const DockAbstractAppIcon = GObject.registerClass({
         this._magnifyScale = 1;
         this._floatLayer = null;
         this._floatClone = null;
-        this._floatChain = [];
-        this._floatChainToken = {};
         this._floatGone = false;
 
         this._hoverSpring = createIconHoverSpring();
@@ -303,10 +298,10 @@ export const DockAbstractAppIcon = GObject.registerClass({
         // Hover and press feedback transforms this.icon._iconBin (non-reactive
         // child) so picking stays anchored where layout puts the button.
         this._signalsHandler.add(this, 'notify::hover', () => this._updateIconMotion());
+        this._signalsHandler.add(this, 'notify::hover', () => trackIconHover(this));
         this._signalsHandler.add(this, 'notify::pressed', () => this._updateIconMotion());
 
         [
-            'apply-custom-theme',
             'running-indicator-style',
             'show-icons-emblems',
             'show-icons-notifications-counter',
@@ -369,7 +364,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
 
         this.get_parent()?.hideLabel?.();
         triggerLaunchBounce(this._launchBounce);
-        this._syncFloat(false);
+        this._updateFloatVisibility();
 
         if (!this._launchTimeline) {
             this._launchTimeline = new Clutter.Timeline({
@@ -416,8 +411,6 @@ export const DockAbstractAppIcon = GObject.registerClass({
 
         if (!active)
             this._stopLaunchBounce();
-        else
-            this._syncFloat(false);
     }
 
     _stopLaunchBounce() {
@@ -429,7 +422,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
         if (this._floatLayer && !this._floatGone) {
             this._floatLayer.translation_x = 0;
             this._floatLayer.translation_y = 0;
-            this._syncFloat(false);
+            this._updateFloatVisibility();
         }
     }
 
@@ -440,15 +433,13 @@ export const DockAbstractAppIcon = GObject.registerClass({
     setMagnifyScale(scale) {
         if (this._floatGone || scale === this._magnifyScale)
             return;
+        const magnified = this._magnifyScale > 1;
         this._magnifyScale = scale;
+        if (magnified === (scale > 1))
+            return;
         if (scale > 1 && !this._floatLayer)
             this._ensureFloat();
-        this._syncFloat(false);
-    }
-
-    syncFloatFromStrip() {
-        if (this._floatLayer?.visible && !this._floatGone)
-            this._syncFloat(true);
+        this._updateFloatVisibility();
     }
 
     _ensureFloat() {
@@ -467,48 +458,12 @@ export const DockAbstractAppIcon = GObject.registerClass({
         Main.uiGroup.add_child(this._floatLayer);
 
         // Attention bounce writes clone translations; floating starts and ends with them.
-        const sync = () => this._syncFloat(false);
+        const sync = () => this._updateFloatVisibility();
         this._floatClone.connectObject(
             'notify::translation-x', sync,
             'notify::translation-y', sync, this);
-        // Tear down any active float when unmapped; ancestor signals are
-        // connected lazily only while the clone is actually floating.
-        this.connectObject('notify::mapped', () => {
-            if (!this.mapped && this._floatLayer?.visible)
-                this._syncFloat();
-        }, this);
+        this.connectObject('notify::mapped', sync, this);
         return this._floatLayer;
-    }
-
-    // Track only the signals that can actually shift the icon's stage pose:
-    // iconBin's own transforms + allocation on ancestors up to Main.uiGroup.
-    // Strip subpixel translations push directly via syncFloatFromStrip().
-    _connectFloatChain() {
-        this._disconnectFloatChain();
-        const iconBin = this.icon?._iconBin;
-        if (!iconBin)
-            return;
-        const sync = () => {
-            if (this._floatLayer?.visible)
-                this._syncFloat();
-        };
-        iconBin.connectObject(
-            'notify::allocation', sync,
-            'notify::translation-x', sync,
-            'notify::translation-y', sync,
-            'notify::scale-x', sync, this._floatChainToken);
-        this._floatChain.push(iconBin);
-
-        for (let actor = iconBin.get_parent(); actor && actor !== Main.uiGroup; actor = actor.get_parent()) {
-            actor.connectObject('notify::allocation', sync, this._floatChainToken);
-            this._floatChain.push(actor);
-        }
-    }
-
-    _disconnectFloatChain() {
-        for (const actor of this._floatChain)
-            actor.disconnectObject(this._floatChainToken);
-        this._floatChain = [];
     }
 
     // Just above the dock, so the copy paints over the dock's own background
@@ -526,73 +481,51 @@ export const DockAbstractAppIcon = GObject.registerClass({
             Main.uiGroup.set_child_above_sibling(label, this._floatLayer);
     }
 
-    _syncFloat(updatePosition = true) {
+    _updateFloatVisibility() {
         const layer = this._floatLayer;
+        if (!layer || this._floatGone)
+            return;
         const clone = this._floatClone;
-        const iconBin = this._floatGone ? null : this.icon?._iconBin;
-        if (!layer || !iconBin)
+        const floating = this.mapped && (this._magnifyScale > 1 ||
+            this._launchBounce.active || clone.translation_x !== 0 || clone.translation_y !== 0);
+        if (floating === layer.visible)
             return;
 
-        const floating = this.mapped && (this._magnifyScale > 1 ||
-            this._launchBounce.active ||
-            layer.translation_x !== 0 || layer.translation_y !== 0 ||
-            clone.translation_x !== 0 || clone.translation_y !== 0);
-        const visibilityChanged = floating !== layer.visible;
-        if (floating && (visibilityChanged || (updatePosition && iconBin.has_allocation())))
-            this._syncFloatPosition(iconBin);
-        if (visibilityChanged) {
-            if (floating) {
-                this._connectFloatChain();
-                this._stackFloat();
-            } else {
-                this._disconnectFloatChain();
-            }
-            layer.visible = floating;
-            // Hides the bin and its tile background together; the background
-            // left in the dock would read as an empty slot under the floating
-            // icon. Opacity rather than a style change: a new style starts a
-            // theme transition that keeps repainting after the bounce ends.
-            // The clone paints the bin at its own opacity, so it is unaffected.
-            this.icon.opacity = floating ? 0 : 255;
-        }
         if (floating) {
-            const baseScale = this._magnifyScale * iconBin.scale_x;
-            const pos = Utils.getPosition();
-            const isHorizontal = pos === St.Side.TOP || pos === St.Side.BOTTOM;
-            const scaleX = baseScale * (isHorizontal ? this._launchScaleAcross : this._launchScaleLift);
-            const scaleY = baseScale * (isHorizontal ? this._launchScaleLift : this._launchScaleAcross);
-            if (clone.scale_x !== scaleX || clone.scale_y !== scaleY)
-                clone.set_scale(scaleX, scaleY);
-            // A custom transform replaces the layer's normal translation.
-            // Include the launch bounce here so it still composes with the
-            // clone's magnification and attention animation.
-            const x = this._floatX + layer.translation_x;
-            const y = this._floatY + layer.translation_y;
-            if (this._floatRenderX !== x || this._floatRenderY !== y) {
-                this._floatRenderX = x;
-                this._floatRenderY = y;
-                this._floatTransform ??= new Graphene.Matrix();
-                this._floatPoint ??= new Graphene.Point3D();
-                this._floatPoint.init(x, y, 0);
-                this._floatTransform.init_translate(this._floatPoint);
-                layer.set_transform(this._floatTransform);
-            }
+            this._stackFloat();
+            this.get_parent().get_parent()._delegate.watchStrip();
         }
-        if (floating || visibilityChanged)
-            this.get_parent()?.syncLabelPosition?.();
+        layer.visible = floating;
+        // Hide the tile with its bin. The clone paints at its own opacity.
+        this.icon.opacity = floating ? 0 : 255;
+        this._notificationBadge?.setFloating(floating);
+    }
+
+    _syncFloat(cx, cy, horizontal) {
+        const clone = this._floatClone;
+        const bin = this.icon._iconBin;
+        const scale = this._magnifyScale * bin.scale_x;
+        const sx = scale * (horizontal ? this._launchScaleAcross : this._launchScaleLift);
+        const sy = scale * (horizontal ? this._launchScaleLift : this._launchScaleAcross);
+        if (clone.scale_x !== sx || clone.scale_y !== sy)
+            clone.set_scale(sx, sy);
+        this._syncFloatPosition(cx - bin.width / 2, cy - bin.height / 2);
         this._notificationBadge?.syncFloating();
     }
 
-    _syncFloatPosition(iconBin) {
-        // Read the bin before its hover/press scale, which the clone already
-        // applies. Position the copy before showing it. Later allocations
-        // move it without forcing layout on every scale change.
-        const box = iconBin.get_allocation_box();
-        const [parentX, parentY] = iconBin.get_parent().get_transformed_position();
-        const x = parentX + box.x1 + iconBin.translation_x;
-        const y = parentY + box.y1 + iconBin.translation_y;
-        this._floatX = x;
-        this._floatY = y;
+    _syncFloatPosition(left, top) {
+        const layer = this._floatLayer;
+        const x = left + layer.translation_x;
+        const y = top + layer.translation_y;
+        if (this._floatRenderX === x && this._floatRenderY === y)
+            return;
+        this._floatRenderX = x;
+        this._floatRenderY = y;
+        this._floatTransform ??= new Graphene.Matrix();
+        this._floatPoint ??= new Graphene.Point3D();
+        this._floatPoint.init(x, y, 0);
+        this._floatTransform.init_translate(this._floatPoint);
+        layer.set_transform(this._floatTransform);
     }
 
     _getHoverTargets() {
@@ -700,7 +633,6 @@ export const DockAbstractAppIcon = GObject.registerClass({
         this._launchTimeline?.stop();
         this._launchTimeline = null;
         resetLaunchBounce(this._launchBounce);
-        this._disconnectFloatChain();
         this._floatLayer?.destroy();
         this._floatLayer = null;
         this._floatClone = null;
@@ -731,6 +663,8 @@ export const DockAbstractAppIcon = GObject.registerClass({
 
     vfunc_scroll_event(scrollEvent) {
         const {settings} = Docking.DockManager;
+        if (settings.scrollAction === scrollAction.CHANGE_VOLUME)
+            return handleIconScroll(this, scrollEvent);
         const isEnabled = settings.scrollAction === scrollAction.CYCLE_WINDOWS;
         if (!isEnabled)
             return Clutter.EVENT_PROPAGATE;
@@ -1053,42 +987,16 @@ export const DockAbstractAppIcon = GObject.registerClass({
             return;
         }
 
-        // We check what type of click we have and if the modifier SHIFT is
-        // being used. We then define what buttonAction should be for this
-        // event.
-        let buttonAction = 0;
+        // Shift is the only modifier left.
         const {settings} = Docking.DockManager;
-        if (button && button === 2) {
-            if (modifiers & Clutter.ModifierType.SHIFT_MASK)
-                buttonAction = settings.shiftMiddleClickAction;
-            else
-                buttonAction = settings.middleClickAction;
-        } else if (button && button === 1) {
-            if (modifiers & Clutter.ModifierType.SHIFT_MASK)
-                buttonAction = settings.shiftClickAction;
-            else
-                buttonAction = settings.clickAction;
-        }
-
-        switch (buttonAction) {
-        case clickAction.FOCUS_OR_APP_SPREAD:
-            if (!Docking.DockManager.getDefault().appSpread.supported)
-                buttonAction = clickAction.FOCUS_OR_PREVIEWS;
-            break;
-
-        case clickAction.FOCUS_MINIMIZE_OR_APP_SPREAD:
-            if (!Docking.DockManager.getDefault().appSpread.supported)
-                buttonAction = clickAction.FOCUS_MINIMIZE_OR_PREVIEWS;
-            break;
-        }
+        const buttonAction = {
+            1: modifiers ? clickAction.MINIMIZE : settings.clickAction,
+            2: modifiers ? clickAction.LAUNCH : settings.middleClickAction,
+        }[button] ?? clickAction.SKIP;
 
         // We check if the app is running, and that the # of windows is > 0 in
         // case we use workspace isolation.
         const windows = this.getInterestingWindows();
-
-        // Some action modes (e.g. MINIMIZE_OR_OVERVIEW) require overview to remain open
-        // This variable keeps track of this
-        let shouldHideOverview = true;
 
         // We customize the action only when the application is already running
         if (this.running) {
@@ -1101,8 +1009,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
                 if (!Main.overview.visible || modifiers) {
                     // If we have button=2 or a modifier, allow minimization even if
                     // the app is not focused
-                    if (this.focused && !hasUrgentWindows || button === 2 ||
-                        modifiers & Clutter.ModifierType.SHIFT_MASK) {
+                    if (this.focused && !hasUrgentWindows || button === 2 || modifiers) {
                         const allWindows = button === 1 && !modifiers;
                         this._minimizeWindow(allWindows);
                     } else {
@@ -1111,28 +1018,6 @@ export const DockAbstractAppIcon = GObject.registerClass({
                 } else {
                     const [w] = windows;
                     Main.activateWindow(w);
-                }
-                break;
-
-            case clickAction.MINIMIZE_OR_OVERVIEW:
-                // When a single window is present, toggle minimization
-                // If only one windows is present toggle minimization, but
-                // only when triggered with the simple click action
-                // (no modifiers, no middle click).
-                if (singleOrUrgentWindows && !modifiers && button === 1) {
-                    const [w] = windows;
-                    if (this.focused) {
-                        // Window is raised, minimize it
-                        this._minimizeWindow(w);
-                    } else {
-                        // Window is minimized, raise it
-                        Main.activateWindow(w);
-                    }
-                    // Launch overview when multiple windows are present
-                    // TODO: only show current app windows when gnome shell API will allow it
-                } else {
-                    shouldHideOverview = false;
-                    Main.overview.toggle();
                 }
                 break;
 
@@ -1218,32 +1103,6 @@ export const DockAbstractAppIcon = GObject.registerClass({
                 }
                 break;
 
-            case clickAction.FOCUS_OR_APP_SPREAD:
-                if (this.focused && !singleOrUrgentWindows && !modifiers && button === 1) {
-                    shouldHideOverview = false;
-                    Docking.DockManager.getDefault().appSpread.toggle(this.app);
-                } else {
-                    // Activate the first window
-                    Main.activateWindow(windows[0]);
-                }
-                break;
-
-            case clickAction.FOCUS_MINIMIZE_OR_APP_SPREAD:
-                if (this.focused && !singleOrUrgentWindows && !modifiers && button === 1) {
-                    shouldHideOverview = false;
-                    Docking.DockManager.getDefault().appSpread.toggle(this.app);
-                } else if (!this.focused) {
-                    // Activate the first window
-                    Main.activateWindow(windows[0]);
-                } else {
-                    this._minimizeWindow();
-                }
-                break;
-
-            case clickAction.QUIT:
-                this.closeAllWindows();
-                break;
-
             case clickAction.SKIP:
                 Main.activateWindow(windows[0]);
                 break;
@@ -1252,9 +1111,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
             this.launchNewWindow();
         }
 
-        // Hide overview except when action mode requires it
-        if (shouldHideOverview)
-            Main.overview.hide();
+        Main.overview.hide();
     }
 
     shouldShowTooltip() {
@@ -1526,6 +1383,15 @@ const DockAppIcon = GObject.registerClass({
         super._init(app, monitorIndex, iconAnimator);
 
         this._signalsHandler.add(tracker, 'notify::focus-app', () => this._updateFocusState());
+        Docking.DockManager.getDefault().backgroundApps.watch(this);
+    }
+
+    setBackgroundRunning(running) {
+        this.backgroundRunning = running;
+        this._indicator.update();
+        this._updateAccessibleName();
+        if (this._menu?.isOpen)
+            this._menu.update();
     }
 });
 
@@ -1593,6 +1459,8 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
 
         this.actor.add_style_class_name('app-menu');
         this.actor.add_style_class_name('dock-app-menu');
+        // Shell may still measure the menu when its source goes away.
+        Utils.deferActorDestroy(this.actor);
 
         // Chain our visibility and lifecycle to that of the source
         this._signalsHandler.add(source, 'notify::mapped', () => {
@@ -1654,6 +1522,7 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
 
         delete this._allWindowsMenuItem;
         delete this._quitMenuItem;
+        delete this._stopMenuItem;
     }
 
     _rebuildMenu() {
@@ -1844,6 +1713,13 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
     // update menu content when application windows change. This is desirable as actions
     // acting on windows (closing) are performed while the menu is shown.
     update() {
+        if (this.sourceActor.backgroundRunning && !this._stopMenuItem) {
+            this._stopMenuItem = this._appendMenuItem(__('Stop Running in Background'));
+            this._stopMenuItem.connect('activate', () =>
+                Docking.DockManager.getDefault().backgroundApps.stop(this.sourceActor).catch(logError));
+        }
+        if (this._stopMenuItem)
+            this._stopMenuItem.visible = this.sourceActor.backgroundRunning;
         // update, show or hide the quit menu
         if (this.sourceActor.windowsCount > 0) {
             if (this.sourceActor.windowsCount === 1) {
@@ -1887,9 +1763,6 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
             if (windows.length > 0) {
                 this._allWindowsMenuItem.show();
                 this._allWindowsMenuItem.setSensitive(true);
-
-                if (Docking.DockManager.settings.defaultWindowsPreviewToOpen)
-                    this._allWindowsMenuItem.menu.open();
             }
         }
 
@@ -2132,11 +2005,12 @@ export function itemShowLabel() {
  * Where an item's label goes: beside the item, towards the screen interior,
  * and past a magnified icon's grown edge rather than over it.
  *
+ * @param {object|null} pose item and icon coordinates from the strip
  * @returns {number[]} the label's stage position
  */
-export function itemPlaceLabel() {
+export function itemPlaceLabel(pose = null) {
     /* eslint-disable no-invalid-this */
-    const [stageX, stageY] = this.get_transformed_position();
+    const [stageX, stageY] = pose ? [pose.x, pose.y] : this.get_transformed_position();
     const node = this.label.get_theme_node();
 
     const itemWidth  = this.allocation.x2 - this.allocation.x1;
@@ -2158,7 +2032,10 @@ export function itemPlaceLabel() {
     const iconBin = this.child?.icon?._iconBin;
     let centerX = stageX + itemWidth / 2;
     let centerY = stageY + itemHeight / 2;
-    if (iconBin?.has_allocation()) {
+    if (pose) {
+        centerX = pose.cx;
+        centerY = pose.cy;
+    } else if (iconBin?.has_allocation()) {
         const binBox = iconBin.get_allocation_box();
         const [binX, binY] = iconBin.get_parent().get_transformed_position();
         centerX = binX + binBox.x1 + iconBin.translation_x + binBox.get_width() / 2;
@@ -2244,6 +2121,8 @@ export function updateIconAccessibleName({
     if (!accessibleName)
         return;
 
+    if (icon.backgroundRunning)
+        accessibleName = __('%s, running in the background').format(accessibleName);
     if (overlayNumber >= 0) {
         // Translators: This is the name of a dash item while the number
         // overlay is shown; %d is the hot-key number and %s is the app name.

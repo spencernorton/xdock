@@ -21,12 +21,17 @@ export class NotificationsMonitor {
         });
 
         this._appNotifications = Object.create(null);
+        this._dndMode = !this._settings.get_boolean('show-banners');
+        this._isEnabled = false;
+    }
+
+    // Until then, and after destroy(), no app has notifications.
+    start() {
         this._signalsHandler = new Utils.GlobalSignalsHandler(this);
 
         const getIsEnabled = () => !this.dndMode &&
             Docking.DockManager.settings.showIconsNotificationsCounter;
 
-        this._dndMode = !this._settings.get_boolean('show-banners');
         this._isEnabled = getIsEnabled();
         const checkIsEnabled = () => {
             const isEnabled = getIsEnabled();
@@ -58,7 +63,8 @@ export class NotificationsMonitor {
         this.emit('destroy');
         this._signalsHandler?.destroy();
         this._signalsHandler = null;
-        this._appNotifications = null;
+        this._appNotifications = Object.create(null);
+        this._isEnabled = false;
         this._settings = null;
     }
 

@@ -4,6 +4,7 @@ import {
     Clutter,
     GLib,
     GObject,
+    Graphene,
     Meta,
     Shell,
     St,
@@ -17,11 +18,6 @@ import {
     Main,
     Overview,
 } from './dependencies/shell/ui.js';
-
-import {
-    Config,
-    Util,
-} from './dependencies/shell/misc.js';
 
 import {
     AppIcons,
@@ -39,17 +35,11 @@ import {SlotKind, StripStore} from './stripStore.js';
 const DASH_ANIMATION_TIME = Dash.DASH_ANIMATION_TIME ?? 200;
 const DASH_ITEM_HOVER_TIMEOUT = Dash.DASH_ITEM_HOVER_TIMEOUT ?? 300;
 const OVERVIEW_ANIMATION_TIME = Overview.ANIMATION_TIME ?? 250;
-// `Util` binds misc/util.js, which has never exported SCROLL_TIME -- the value
-// lives as a non-exported const in misc/animationUtils.js. Reading it off the
-// namespace yields undefined, and `ease()` floors an undefined duration to 0,
-// so the scroll became a hard jump with the easing mode silently discarded.
-const SCROLL_TIME = Util.SCROLL_TIME ?? 100;
+// The Shell does not export its own value.
+const SCROLL_TIME = 100;
 const DASH_VISIBILITY_TIMEOUT = 3;
 
-const Labels = Object.freeze({
-    SHOW_MOUNTS: Symbol('show-mounts'),
-    FIRST_LAST_CHILD_WORKAROUND: Symbol('first-last-child-workaround'),
-});
+const SHOW_MOUNTS = Symbol('show-mounts');
 
 /**
  * Resolve a Shell.App from a DND drag source without calling private
@@ -149,13 +139,6 @@ class DockDashItemContainer extends Dash.DashItemContainer {
         };
     }
 
-    getMagnifyAxisCenter() {
-        const actor = this.child?.icon?._iconBin ?? this;
-        const [x, y] = actor.get_transformed_position();
-        const [width, height] = actor.get_transformed_size();
-        return this._magnifyHorizontal ? x + width / 2 : y + height / 2;
-    }
-
     setMagnifyTranslation(value) {
         if (this._magnifyHorizontal) {
             if (this.translation_x === value)
@@ -166,9 +149,6 @@ class DockDashItemContainer extends Dash.DashItemContainer {
                 return;
             this.translation_y = value;
         }
-        this.child?.syncFloatFromStrip?.();
-        if (this.label?.visible)
-            this.syncLabelPosition();
     }
 
     showLabel() {
@@ -183,11 +163,11 @@ class DockDashItemContainer extends Dash.DashItemContainer {
 
     // Keeps a showing label on the magnified icon as it grows, shrinks and
     // is pushed along by its neighbours.
-    syncLabelPosition() {
+    syncLabelPosition(pose) {
         if (this._itemDestroyed || !this.label?.visible || !this._labelText || !this.has_allocation() ||
             !this.label.get_stage())
             return;
-        const [x, y] = AppIcons.itemPlaceLabel.call(this);
+        const [x, y] = AppIcons.itemPlaceLabel.call(this, pose);
         if (x === this._lastLabelX && y === this._lastLabelY)
             return;
         this._lastLabelX = x;
@@ -271,8 +251,7 @@ class DockStripLayout extends Clutter.LayoutManager {
         const availW = Math.max(0, box.get_width());
         const availH = Math.max(0, box.get_height());
         const availAxis = isHorizontal ? availW : availH;
-        const anchor = dash._getStripAnchor();
-        const baseOffset = Math.max(0, availAxis - layout.liveTotal) * anchor;
+        const baseOffset = Math.max(0, availAxis - layout.liveTotal) / 2;
 
         for (let i = 0; i < dash._store.slots.length; i++) {
             const slot = dash._store.slots[i];
@@ -298,7 +277,12 @@ class DockStripLayout extends Clutter.LayoutManager {
             }
         }
 
-        dash._syncStripSubpixels(layout, box, baseOffset);
+        if (dash._store.influence.value > 0 || dash._stripTimeline?.is_playing()) {
+            dash.watchStrip();
+            // This layout may belong to a frame that began before the watch.
+            if (!dash._stripFollowed)
+                dash._syncStrip();
+        }
     }
 });
 
@@ -318,7 +302,7 @@ const baseIconSizes = [16, 22, 24, 32, 48, 64, 96, 128];
 /**
  * Self-contained dock dash backed by StripStore + DockStripLayout.
  *
- * Owns its icon strip, pluggable slots, spring-driven magnification, virtual
+ * Owns its icon strip, slots, spring-driven magnification, virtual
  * drag-and-drop insertion gap, and hover labels directly with zero delegation
  * to GNOME Shell's private Dash.Dash.prototype methods.
  */
@@ -369,7 +353,6 @@ export const DockDash = GObject.registerClass({
         this._currentLayout = null;
         this._stripTimeline = null;
         this._stripStartedAt = 0;
-        this._magnifyTimelineActivated = false;
         this._lastStepLayoutWidth = -1;
 
         this._iconDrop = new IconDropAnimation();
@@ -384,6 +367,7 @@ export const DockDash = GObject.registerClass({
         this._magnifyStageX = NaN;
         this._magnifyStageY = NaN;
         this._magnifyReleases = new Map();
+        this._visibleFor = new Set();
         this._anchorOrigin = NaN;
         this._anchorRestTotal = 0;
         this._anchorAcrossStart = NaN;
@@ -435,7 +419,7 @@ export const DockDash = GObject.registerClass({
             x_expand: this._isHorizontal,
         });
         this._boxContainer.add_child(this._box);
-        Utils.addActor(this._scrollView, this._boxContainer);
+        this._scrollView.add_child(this._boxContainer);
         this._dashContainer.add_child(this._scrollView);
 
         this._showAppsIcon = new AppIcons.DockShowAppsIcon(this._position);
@@ -443,10 +427,6 @@ export const DockDash = GObject.registerClass({
         this._showAppsIcon.icon.setIconSize(this.iconSize);
         this._showAppsIcon.x_expand = false;
         this._showAppsIcon.y_expand = false;
-        this.showAppsButton.connect('notify::hover', a => {
-            if (this._showAppsIcon.get_parent() === this._boxContainer)
-                this._ensureItemVisibility(a);
-        });
         if (!this._isHorizontal)
             this._showAppsIcon.y_align = Clutter.ActorAlign.START;
         this._hookUpLabel(this._showAppsIcon, this._showAppsIcon);
@@ -560,68 +540,8 @@ export const DockDash = GObject.registerClass({
         }, this);
     }
 
-    // Public extensible SlotProvider API for future dock slot types.
-    registerSlotProvider(provider) {
-        this._store.registerSlotProvider(provider);
-        this._queueRedisplay();
-    }
-
-    unregisterSlotProvider(providerId) {
-        this._store.unregisterSlotProvider(providerId);
-        this._queueRedisplay();
-    }
-
     get isMagnifying() {
         return this._store.influence.value > 0 || Boolean(this._stripTimeline?.is_playing());
-    }
-
-    // Compatibility getters for existing diagnostics & native test suites.
-    get _magnifyInfluence() {
-        return this._store.influence.value;
-    }
-
-    get _magnifyTimeline() {
-        return this._magnifyTimelineActivated ? this._stripTimeline : null;
-    }
-
-    get _magnifyRebasing() {
-        return false;
-    }
-
-    get _magnifyLayoutId() {
-        return 0;
-    }
-
-    get _dragPlaceholder() {
-        return this._store.dropGapIndex >= 0
-            ? {index: this._store.dropGapIndex, width: this._store.dropGapWidth.value}
-            : null;
-    }
-
-    get _dragPlaceholderPos() {
-        return this._store.dropGapIndex;
-    }
-
-    get _magnifyRest() {
-        if (!this._restOriginValid || !this._currentLayout)
-            return null;
-        const items = [];
-        const scales = [];
-        for (let i = 0; i < this._store.slots.length; i++) {
-            const slot = this._store.slots[i];
-            const item = this._currentLayout.items[i];
-            if (slot.kind !== SlotKind.SEPARATOR && slot.meta?.actor && item) {
-                items.push(slot.meta.actor);
-                scales.push(item.scale);
-            }
-        }
-        return {
-            items,
-            scales,
-            total: this._currentLayout.restTotal,
-            axisStart: this._liveRestOrigin(this._currentLayout),
-            pitch: this._currentLayout.pitch,
-        };
     }
 
     vfunc_get_preferred_height(forWidth) {
@@ -647,6 +567,8 @@ export const DockDash = GObject.registerClass({
     }
 
     _onDestroy() {
+        if (this._stripFrame)
+            global.stage.disconnect(this._stripFrame);
         [...this._magnifyReleases.values()].forEach(cancel => cancel());
         this._magnifyVisible = false;
         this._disconnectMagnifyCursor();
@@ -1127,12 +1049,6 @@ export const DockDash = GObject.registerClass({
         return limit > 0 ? limit : Infinity;
     }
 
-    _getStripAnchor() {
-        const {settings} = Docking.DockManager;
-        const anchoredAtStart = settings.dockExtended && !settings.alwaysCenterIcons;
-        return anchoredAtStart ? Number(this._isStripRtl()) : 0.5;
-    }
-
     _measureOutsideSize(restTotal) {
         if (!this._dashContainer.get_stage())
             return 0;
@@ -1166,9 +1082,8 @@ export const DockDash = GObject.registerClass({
         if (!(layout.pitch > 0))
             return false;
 
-        const anchor = this._getStripAnchor();
         const currentStart = this._isHorizontal ? stageX : stageY;
-        const candidateOrigin = currentStart + layout.growth * anchor;
+        const candidateOrigin = currentStart + layout.growth / 2;
         const keepSubpixelOrigin = this._store.influence.value > 0 &&
             Number.isFinite(this._anchorOrigin) &&
             Math.abs(candidateOrigin - this._liveRestOrigin(layout)) <= 1;
@@ -1187,10 +1102,9 @@ export const DockDash = GObject.registerClass({
     _liveRestOrigin(layout) {
         if (!this._restOriginValid) {
             const [stageX, stageY] = this._box.get_transformed_position();
-            return (this._isHorizontal ? stageX : stageY) + layout.growth * this._getStripAnchor();
+            return (this._isHorizontal ? stageX : stageY) + layout.growth / 2;
         }
-        return this._anchorOrigin -
-            (layout.restTotal - this._anchorRestTotal) * this._getStripAnchor();
+        return this._anchorOrigin - (layout.restTotal - this._anchorRestTotal) / 2;
     }
 
     _isMagnifyHit(x, y, layout) {
@@ -1230,7 +1144,6 @@ export const DockDash = GObject.registerClass({
         const axis = this._isHorizontal ? x : y;
         const restStart = this._liveRestOrigin(layout);
         this._store.setPointer(inside, axis - restStart);
-        this._magnifyTimelineActivated = true;
         this._ensureStripTimeline();
     }
 
@@ -1323,7 +1236,6 @@ export const DockDash = GObject.registerClass({
         return this._store.computeLayout({
             spacing: this._stripSpacing(),
             rtl: this._isStripRtl(),
-            anchor: this._getStripAnchor(),
             maxTotal: maxStripTotal,
             magnifyEnabled: this._isMagnifyEnabled(),
             maxScale: settings.magnifyMaxScale,
@@ -1365,24 +1277,85 @@ export const DockDash = GObject.registerClass({
         return layout;
     }
 
-    _syncStripSubpixels(layout, _box, _baseOffset) {
-        if (!layout || (this._store.influence.value === 0 && !this._stripTimeline?.is_playing())) {
-            for (const slot of this._store.slots)
-                slot.meta?.actor?.setMagnifyTranslation?.(0);
-            return;
-        }
+    // Several can need the dock at the same time. It may hide after the last.
+    holdVisible(reason) {
+        this._visibleFor.add(reason);
+        this.requiresVisibility = true;
+    }
 
-        const restStart = this._liveRestOrigin(layout);
-        for (let i = 0; i < this._store.slots.length; i++) {
-            const slot = this._store.slots[i];
-            const item = layout.items[i];
-            const actor = slot.meta?.actor;
-            if (!actor || !actor.visible || !actor.setMagnifyTranslation || !item)
-                continue;
-            const target = restStart + item.restCenter + item.offset;
-            const current = actor.getMagnifyAxisCenter();
-            const previous = this._isHorizontal ? actor.translation_x : actor.translation_y;
-            actor.setMagnifyTranslation(previous + target - current);
+    releaseVisible(reason) {
+        this._visibleFor.delete(reason);
+        this.requiresVisibility = this._visibleFor.size > 0;
+    }
+
+    // The slider and overview can move the whole row without allocating it.
+    // Clutter settles what to repaint right after the layout, so have the
+    // layout done here and move the copies before that.
+    watchStrip() {
+        this._stripFrame ??= global.stage.connect('before-update', (_stage, view) => {
+            if (!this._box.peek_stage_views().includes(view))
+                return;
+            this._stripFollowed = true;
+            for (let actor = this._box; actor; actor = actor.get_parent())
+                actor.get_allocation_box();
+            this._syncStrip();
+        });
+    }
+
+    _syncStrip() {
+        const layout = this._currentLayout;
+        const moving = this._store.influence.value > 0 || this._stripTimeline?.is_playing();
+        let active = moving;
+        if (layout && this._box.mapped) {
+            const [x, y] = this._box.get_transformed_position();
+            const horizontal = this._isHorizontal;
+            const rest = this._restOriginValid ? this._liveRestOrigin(layout)
+                : (horizontal ? x : y) + layout.growth / 2;
+            const point = new Graphene.Point3D();
+            for (const [i, slot] of this._store.slots.entries()) {
+                const actor = slot.meta?.actor;
+                const item = layout.items[i];
+                if (!actor?.setMagnifyTranslation || !actor.mapped || !item)
+                    continue;
+
+                const icon = actor.child;
+                const floating = icon?._floatLayer?.visible;
+                if (!moving && !floating)
+                    continue;
+                const bin = icon?.icon?._iconBin ?? actor;
+                point.init(bin.width / 2, bin.height / 2, 0);
+                const center = bin.apply_relative_transform_to_point(this._box, point);
+                let cx = x + center.x;
+                let cy = y + center.y;
+                if (moving) {
+                    const target = rest + item.restCenter + item.offset;
+                    // Match Clutter's 1/256 pixel stage coordinates for the copy.
+                    const delta = target - (horizontal ? cx : cy);
+                    if (Math.abs(delta) > 0.0001) {
+                        const previous = horizontal ? actor.translation_x : actor.translation_y;
+                        actor.setMagnifyTranslation(previous + delta);
+                    }
+                    if (horizontal)
+                        cx = Math.round(target * 256) / 256;
+                    else
+                        cy = Math.round(target * 256) / 256;
+                }
+                if (floating) {
+                    active = true;
+                    icon._syncFloat(cx, cy, horizontal);
+                }
+                if (actor.label?.visible) {
+                    actor.syncLabelPosition({
+                        x: x + actor.x + actor.translation_x,
+                        y: y + actor.y + actor.translation_y, cx, cy,
+                    });
+                }
+            }
+        }
+        if (!active) {
+            global.stage.disconnect(this._stripFrame);
+            this._stripFrame = null;
+            this._stripFollowed = false;
         }
     }
 
@@ -1397,32 +1370,11 @@ export const DockDash = GObject.registerClass({
         if (event.get_scroll_direction() !== Clutter.ScrollDirection.SMOOTH)
             return Clutter.EVENT_STOP;
 
-        let adjustment;
-        let delta = 0;
-
-        if (this._isHorizontal) {
-            adjustment = this._scrollView.get_hadjustment
-                ? this._scrollView.get_hadjustment()
-                : this._scrollView.get_hscroll_bar().get_adjustment();
-        } else {
-            adjustment = this._scrollView.get_vadjustment
-                ? this._scrollView.get_vadjustment()
-                : this._scrollView.get_vscroll_bar().get_adjustment();
-        }
-
-        const increment = adjustment.step_increment;
+        const adjustment = this._isHorizontal
+            ? this._scrollView.hadjustment : this._scrollView.vadjustment;
         const [dx, dy] = event.get_scroll_delta();
-
-        if (this._isHorizontal)
-            delta = (Math.abs(dx) > Math.abs(dy) ? dx : dy) * increment;
-        else
-            delta = dy * increment;
-
-        const value = adjustment.get_value();
-        if (Number.isNaN(value))
-            adjustment.set_value(delta);
-        else
-            adjustment.set_value(value + delta);
+        const delta = this._isHorizontal && Math.abs(dx) > Math.abs(dy) ? dx : dy;
+        adjustment.set_value((adjustment.value || 0) + delta * adjustment.step_increment);
 
         return Clutter.EVENT_STOP;
     }
@@ -1489,8 +1441,7 @@ export const DockDash = GObject.registerClass({
         }, this);
 
         appIcon.connectObject('notify::focused', () => {
-            const {settings} = Docking.DockManager;
-            if (appIcon.focused && settings.scrollToFocusedApplication)
+            if (appIcon.focused)
                 ensureActorVisibleInScrollView(this._scrollView, item);
         }, this);
 
@@ -1570,7 +1521,7 @@ export const DockDash = GObject.registerClass({
     }
 
     _requireVisibility() {
-        this.requiresVisibility = true;
+        this.holdVisible('request');
 
         if (this._requiresVisibilityTimeout)
             GLib.source_remove(this._requiresVisibilityTimeout);
@@ -1578,7 +1529,7 @@ export const DockDash = GObject.registerClass({
         this._requiresVisibilityTimeout = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT,
             DASH_VISIBILITY_TIMEOUT, () => {
                 this._requiresVisibilityTimeout = 0;
-                this.requiresVisibility = false;
+                this.releaseVisible('request');
                 return GLib.SOURCE_REMOVE;
             });
     }
@@ -1747,20 +1698,6 @@ export const DockDash = GObject.registerClass({
         const dockManager = Docking.DockManager.getDefault();
         const {settings} = dockManager;
 
-        this._scrollView.set({
-            xAlign: Clutter.ActorAlign.FILL,
-            yAlign: Clutter.ActorAlign.FILL,
-        });
-        if (settings.dockExtended) {
-            if (!this._isHorizontal) {
-                this._scrollView.yAlign = settings.alwaysCenterIcons
-                    ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START;
-            } else {
-                this._scrollView.xAlign = settings.alwaysCenterIcons
-                    ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START;
-            }
-        }
-
         if (settings.isolateWorkspaces || settings.isolateMonitors) {
             const monitorIndex = this._monitorIndex;
             running = running.filter(app =>
@@ -1804,9 +1741,9 @@ export const DockDash = GObject.registerClass({
             });
         }
 
-        this._signalsHandler.removeWithLabel(Labels.SHOW_MOUNTS);
+        this._signalsHandler.removeWithLabel(SHOW_MOUNTS);
         if (dockManager.removables) {
-            this._signalsHandler.addWithLabel(Labels.SHOW_MOUNTS,
+            this._signalsHandler.addWithLabel(SHOW_MOUNTS,
                 dockManager.removables, 'changed', this._queueRedisplay.bind(this));
             dockManager.removables.getApps().forEach(removable => {
                 if (!nonFavApps.includes(removable) && !favApps.includes(removable))
@@ -1821,7 +1758,7 @@ export const DockDash = GObject.registerClass({
         }
 
         // Build unified ordered slot descriptors (favorites, optional
-        // separator, running/locations, and registered providers).
+        // separator, running/locations).
         const desired = [];
         const makeAppDescriptor = (app, favorite) => {
             const id = `app:${app.get_id()}`;
@@ -1843,17 +1780,10 @@ export const DockDash = GObject.registerClass({
             };
         };
 
-        for (const extra of this._store.getProviderSlots('before-favorites'))
-            desired.push(extra);
-
         for (const app of favApps)
             desired.push(makeAppDescriptor(app, true));
 
-        const afterFavExtras = this._store.getProviderSlots('after-favorites');
-        const endExtras = this._store.getProviderSlots('end');
-        const hasRightSection = nonFavApps.length > 0 || afterFavExtras.length > 0 || endExtras.length > 0;
-
-        if (favApps.length > 0 && hasRightSection) {
+        if (favApps.length > 0 && nonFavApps.length > 0) {
             const sep = this._ensureSeparator();
             if (!sep.get_parent())
                 this._box.add_child(sep);
@@ -1871,21 +1801,14 @@ export const DockDash = GObject.registerClass({
             this._separator = null;
         }
 
-        for (const extra of afterFavExtras)
-            desired.push(extra);
-
         for (const app of nonFavApps)
             desired.push(makeAppDescriptor(app, false));
-
-        for (const extra of endExtras)
-            desired.push(extra);
 
         const animate = this._shownInitially &&
             !Main.layoutManager._startingUp &&
             !Main.overview.animationInProgress &&
             animationsEnabled();
-        if (!this._shownInitially)
-            this._shownInitially = true;
+        this._shownInitially = true;
 
         const {added, pruned} = this._store.reconcileSlots(desired, {animate});
 
@@ -1955,19 +1878,12 @@ export const DockDash = GObject.registerClass({
     _initializeIconSize(maxSize) {
         const maxAllowed = baseIconSizes[baseIconSizes.length - 1];
         maxSize = Math.min(maxSize, maxAllowed);
-
-        if (Docking.DockManager.settings.iconSizeFixed) {
-            this._availableIconSizes = [maxSize];
-        } else {
-            this._availableIconSizes = baseIconSizes.filter(val => val < maxSize);
-            this._availableIconSizes.push(maxSize);
-        }
+        this._availableIconSizes = Docking.DockManager.settings.iconSizeFixed
+            ? [maxSize] : [...baseIconSizes.filter(val => val < maxSize), maxSize];
     }
 
-    setIconSize(maxSize, doNotAnimate) {
+    setIconSize(maxSize) {
         this._initializeIconSize(maxSize);
-        if (doNotAnimate)
-            this._shownInitially = false;
         this._queueRedisplay();
     }
 
@@ -2062,43 +1978,22 @@ export const DockDash = GObject.registerClass({
             return;
 
         const {settings} = Docking.DockManager;
-        const notifiedProperties = [];
-        const showAppsContainer = settings.showAppsAlwaysInTheEdge || !settings.dockExtended
-            ? this._dashContainer : this._boxContainer;
-        const parent = this._showAppsIcon.get_parent();
+        const container = this._dashContainer;
         const edge = settings.showAppsAtTop
-            ? showAppsContainer.get_first_child() : showAppsContainer.get_last_child();
-        if (parent && (parent !== showAppsContainer || edge !== this._showAppsIcon)) {
+            ? container.get_first_child() : container.get_last_child();
+        if (edge === this._showAppsIcon)
+            return;
+
+        if (this._showAppsIcon.get_parent()) {
             this.invalidateMagnifyGeometry();
             this._queueRedisplay();
-        }
-        const needsFirstLastChildWorkaround = Config.PACKAGE_VERSION.split('.')[0] < 49;
-
-        if (needsFirstLastChildWorkaround) {
-            this._signalsHandler.addWithLabel(Labels.FIRST_LAST_CHILD_WORKAROUND,
-                showAppsContainer, 'notify',
-                (_obj, pspec) => notifiedProperties.push(pspec.name));
-        }
-
-        if (this._showAppsIcon.get_parent() !== showAppsContainer) {
-            this._showAppsIcon.get_parent()?.remove_child(this._showAppsIcon);
-            if (settings.showAppsAtTop)
-                showAppsContainer.insert_child_below(this._showAppsIcon, null);
-            else
-                showAppsContainer.insert_child_above(this._showAppsIcon, null);
-        } else if (settings.showAppsAtTop) {
-            showAppsContainer.set_child_below_sibling(this._showAppsIcon, null);
         } else {
-            showAppsContainer.set_child_above_sibling(this._showAppsIcon, null);
+            container.add_child(this._showAppsIcon);
         }
-
-        if (needsFirstLastChildWorkaround) {
-            this._signalsHandler.removeWithLabel(Labels.FIRST_LAST_CHILD_WORKAROUND);
-            if (!notifiedProperties.includes('first-child'))
-                showAppsContainer.notify('first-child');
-            if (!notifiedProperties.includes('last-child'))
-                showAppsContainer.notify('last-child');
-        }
+        if (settings.showAppsAtTop)
+            container.set_child_below_sibling(this._showAppsIcon, null);
+        else
+            container.set_child_above_sibling(this._showAppsIcon, null);
     }
 });
 

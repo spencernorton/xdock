@@ -27,20 +27,8 @@ export default class XDockExtension extends Extension.Extension {
             Main.extensionManager.lookup(this.uuid)?.enabled === false)
             return;
 
-        const manager = new DockManager(this, {
-            onFailClosed: failedManager => {
-                // A runtime capability loss destroys its manager before GNOME
-                // calls disable(). Do not leave the exported integration point
-                // referring to that destroyed object in the meantime.
-                if (dockManager === failedManager)
-                    dockManager = null;
-            },
-        });
-        if (manager.destroyed)
-            return;
-
-        dockManager = manager;
-        this.docks.follow(manager);
+        dockManager = new DockManager(this);
+        this.docks.follow(dockManager);
         // The Shell ends without disabling its extensions, and runs its main
         // loop once more after it destroyed its actors. Its 'shutdown' signal
         // comes too late to disable anything, so follow the first actor to go.

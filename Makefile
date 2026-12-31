@@ -9,12 +9,6 @@ BASE_MODULES = metadata.json \
 # Every JavaScript file at the top level is part of the extension.
 EXTRA_MODULES = $(sort $(wildcard *.js))
 
-EXTRA_MEDIA = logo.svg \
-              glossy.svg \
-              highlight_stacked_bg.svg \
-              highlight_stacked_bg_h.svg \
-              $(NULL)
-
 MSGSRC = $(wildcard po/*.po)
 ifeq ($(strip $(DESTDIR)),)
 	INSTALLTYPE = local
@@ -69,10 +63,11 @@ install-local: _build
 	mkdir -p $(INSTALLBASE)/$(UUID)
 	cp -r ./_build/* $(INSTALLBASE)/$(UUID)/
 ifeq ($(INSTALLTYPE),system)
-	# system-wide settings and locale files
+	# system-wide settings, the shortcut list for Settings, and locale files
 	rm -r $(INSTALLBASE)/$(UUID)/schemas $(INSTALLBASE)/$(UUID)/locale
-	mkdir -p $(SHARE_PREFIX)/glib-2.0/schemas $(SHARE_PREFIX)/locale
+	mkdir -p $(SHARE_PREFIX)/glib-2.0/schemas $(SHARE_PREFIX)/locale $(SHARE_PREFIX)/gnome-control-center/keybindings
 	cp -r ./schemas/*.gschema.xml $(SHARE_PREFIX)/glib-2.0/schemas
+	cp keybindings/*.xml $(SHARE_PREFIX)/gnome-control-center/keybindings
 	cp -r ./_build/locale/* $(SHARE_PREFIX)/locale
 endif
 	-rm -fR _build
@@ -89,8 +84,6 @@ _build: all
 	cp $(BASE_MODULES) $(EXTRA_MODULES) _build
 	cp -a dependencies _build
 	cp stylesheet.css _build
-	mkdir -p _build/media
-	cd media ; cp $(EXTRA_MEDIA) ../_build/media/
 	mkdir -p _build/schemas
 	cp schemas/*.gschema.xml schemas/gschemas.compiled _build/schemas/
 	mkdir -p _build/locale

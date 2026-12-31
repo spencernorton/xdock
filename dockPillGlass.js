@@ -114,58 +114,16 @@ if (rim <= 0.001 && contour <= 0.001) {
 }
 `;
 
-let sharedWhiteTex = null;
-let sharedWhiteCtx = null;
-
-function getWhiteTexture(context) {
-    if (sharedWhiteTex && sharedWhiteCtx === context)
-        return sharedWhiteTex;
-    const data = new Uint8Array([255, 255, 255, 255]);
-    const tex = Cogl.Texture2D.new_from_data(
-        context, 1, 1, Cogl.PixelFormat.RGBA_8888_PRE, 4, data
-    );
-    sharedWhiteTex = tex;
-    sharedWhiteCtx = context;
-    return tex;
-}
-
 function buildPipeline(context, fragmentCode) {
     const pipeline = Cogl.Pipeline.new(context);
-    pipeline.set_layer_texture(0, getWhiteTexture(context));
+    // The fragment code only needs the texture coordinates of a layer.
+    pipeline.set_layer_texture(0, Cogl.Texture2D.new_from_data(
+        context, 1, 1, Cogl.PixelFormat.RGBA_8888_PRE, 4, new Uint8Array(4).fill(255)));
     pipeline.set_layer_filters(0, Cogl.PipelineFilter.NEAREST, Cogl.PipelineFilter.NEAREST);
     const snippet = Cogl.Snippet.new(Cogl.SnippetHook.FRAGMENT, COMMON_SDF, null);
     snippet.set_replace(fragmentCode);
     pipeline.add_snippet(snippet);
-    return {
-        pipeline,
-        uniforms: {
-            w: pipeline.get_uniform_location('u_w'),
-            h: pipeline.get_uniform_location('u_h'),
-            pad: pipeline.get_uniform_location('u_pad'),
-            radius: pipeline.get_uniform_location('u_radius'),
-            exp: pipeline.get_uniform_location('u_exp'),
-            scale: pipeline.get_uniform_location('u_scale'),
-            opacity: pipeline.get_uniform_location('u_opacity'),
-        },
-    };
-}
-
-function setUniforms(entry, w, h, pad, radius, exp, scale, opacity) {
-    const {pipeline, uniforms: u} = entry;
-    if (u.w > -1)
-        pipeline.set_uniform_1f(u.w, w);
-    if (u.h > -1)
-        pipeline.set_uniform_1f(u.h, h);
-    if (u.pad > -1)
-        pipeline.set_uniform_1f(u.pad, pad);
-    if (u.radius > -1)
-        pipeline.set_uniform_1f(u.radius, radius);
-    if (u.exp > -1)
-        pipeline.set_uniform_1f(u.exp, exp);
-    if (u.scale > -1)
-        pipeline.set_uniform_1f(u.scale, scale);
-    if (u.opacity > -1)
-        pipeline.set_uniform_1f(u.opacity, opacity);
+    return pipeline;
 }
 
 /**
@@ -176,10 +134,10 @@ function setUniforms(entry, w, h, pad, radius, exp, scale, opacity) {
 export const DockPillGlassEffect = GObject.registerClass({
     GTypeName: 'XDockPillGlassEffect',
 }, class XDockPillGlassEffect extends Clutter.Effect {
-    _init(params = {}) {
+    _init() {
         super._init();
-        this._cornerRadius = params.cornerRadius ?? 18;
-        this._cornerExponent = params.cornerExponent ?? 3.0;
+        this._cornerRadius = 18;
+        this._cornerExponent = 3.0;
         this._context = null;
         this._shadow = null;
         this._rim = null;
@@ -243,30 +201,29 @@ export const DockPillGlassEffect = GObject.registerClass({
 
     vfunc_paint_node(node, paintContext, _flags) {
         const actor = this.get_actor();
-        if (!actor || !actor.mapped) {
-            if (actor)
-                node.add_child(new Clutter.ActorNode(actor, -1));
-            return;
-        }
         const {width: w, height: h} = actor;
         const opacity = actor.get_paint_opacity() / 255;
-        const fb = paintContext.get_framebuffer?.();
-        const context = fb?.get_context?.();
-        if (!context || w < 4 || h < 4 || opacity <= 0.005) {
+        const context = paintContext.get_framebuffer().get_context();
+        if (w < 4 || h < 4 || opacity <= 0.005) {
             node.add_child(new Clutter.ActorNode(actor, -1));
             return;
         }
 
-        const stage = actor.get_stage();
-        const scale = stage ? St.ThemeContext.get_for_stage(stage).scale_factor : 1;
-        const pad = Math.round(SHADOW_PAD_LOGICAL * scale);
+        const scale = St.ThemeContext.get_for_stage(actor.get_stage()).scale_factor;
+        const pad = this._getPad(actor);
         const rimIn = Math.round(RIM_INSET_LOGICAL * scale);
         const radius = Math.min(this._cornerRadius, Math.min(w, h) * 0.5);
         this._ensurePipelines(context);
-        const key = `${w}|${h}|${pad}|${radius}|${this._cornerExponent}|${scale}|${opacity.toFixed(4)}`;
+        const uniforms = {w, h, pad, radius, exp: this._cornerExponent, scale, opacity};
+        const key = Object.values(uniforms).join('|');
         if (this._lastKey !== key) {
-            setUniforms(this._shadow, w, h, pad, radius, this._cornerExponent, scale, opacity);
-            setUniforms(this._rim, w, h, pad, radius, this._cornerExponent, scale, opacity);
+            for (const pipeline of [this._shadow, this._rim]) {
+                for (const [name, value] of Object.entries(uniforms)) {
+                    const location = pipeline.get_uniform_location(`u_${name}`);
+                    if (location > -1)
+                        pipeline.set_uniform_1f(location, value);
+                }
+            }
             this._lastKey = key;
         }
 
@@ -285,7 +242,7 @@ export const DockPillGlassEffect = GObject.registerClass({
         const cr = Math.min(Math.ceil(radius) + 2, Math.floor(Math.min(w, h) * 0.5));
 
         // 1. Hollow 3-layer shadow strictly outside the pill behind the actor.
-        const shadowNode = new Clutter.PipelineNode(this._shadow.pipeline);
+        const shadowNode = new Clutter.PipelineNode(this._shadow);
         shadowNode.set_name('XDockPillShadow');
         emitQuad(shadowNode, -pad, -pad, w + pad, 0);
         emitQuad(shadowNode, -pad, h, w + pad, h + pad);
@@ -303,7 +260,7 @@ export const DockPillGlassEffect = GObject.registerClass({
         node.add_child(new Clutter.ActorNode(actor, -1));
 
         // 3. Subtle bevel rim glint + 0.75pt dark outer contour strictly along perimeter.
-        const rimNode = new Clutter.PipelineNode(this._rim.pipeline);
+        const rimNode = new Clutter.PipelineNode(this._rim);
         rimNode.set_name('XDockPillRim');
         const outPad = Math.ceil(2 * scale);
         emitQuad(rimNode, -outPad, -outPad, w + outPad, rimIn);

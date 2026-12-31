@@ -9,7 +9,12 @@ export class LauncherEntryRemoteModel {
     constructor() {
         this._entrySourceStacks = new Map();
         this._remoteMaps = new Map();
+        this._launcher_entry_dbus_signal_id = 0;
+        this._dbus_name_owner_changed_signal_id = 0;
+    }
 
+    // Until then, and after destroy(), no app has an entry of its own.
+    start() {
         this._launcher_entry_dbus_signal_id =
             Gio.DBus.session.signal_subscribe(null, // sender
                 'com.canonical.Unity.LauncherEntry', // iface
@@ -19,8 +24,6 @@ export class LauncherEntryRemoteModel {
                 Gio.DBusSignalFlags.NONE,
                 (_connection, senderName, _objectPath, _interfaceName, _signalName, parameters) =>
                     this._onUpdate(senderName, ...parameters.deep_unpack()));
-
-        this._dbus_name_owner_changed_signal_id = 0;
 
         this._acquireUnityDBus();
     }
@@ -67,6 +70,7 @@ export class LauncherEntryRemoteModel {
     destroy() {
         if (this._launcher_entry_dbus_signal_id)
             Gio.DBus.session.signal_unsubscribe(this._launcher_entry_dbus_signal_id);
+        this._launcher_entry_dbus_signal_id = 0;
 
         this._clearNameOwnerWatch();
 

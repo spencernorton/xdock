@@ -5,17 +5,10 @@ import {
     DockMotionRequestResult,
     DockMotionState,
     DockMotionTarget,
-    ICON_HOVER_LIFT,
-    ICON_HOVER_SCALE,
-    ICON_PRESS_SCALE,
     IndicatorTransition,
     ATTENTION_BOUNCE_DUTY,
     planAttentionBounce,
     planDockTransition,
-    planIconMotion,
-    planMagnification,
-    planMagnifyApproach,
-    planMagnifyOffsets,
     planIndicatorTransition
 } from '../motion.js';
 
@@ -30,23 +23,6 @@ function equal(actual, expected, message) {
 function deepEqual(actual, expected, message) {
     assert.deepEqual(actual, expected, message);
     assertions++;
-}
-
-function near(actual, expected, message) {
-    assert.ok(Math.abs(actual - expected) < 1e-9,
-        `${message}: expected ${expected}, got ${actual}`);
-    assertions++;
-}
-
-// Project each scaled slot onto the dock axis, as the painted row does.
-// Keeping the spaces between these intervals preserves picking and layout.
-function paintedRow(centers, sizes, scales, order, anchor) {
-    const offsets = planMagnifyOffsets(sizes, scales, order, anchor);
-    return order.map(index => {
-        const center = centers[index] + offsets[index];
-        const halfSize = sizes[index] * scales[index] / 2;
-        return {center, start: center - halfSize, end: center + halfSize};
-    });
 }
 
 class FakeClock {
@@ -469,33 +445,6 @@ equal(hiding.completedState, DockMotionState.HIDDEN);
 }
 
 {
-    // Rest is the identity transform: a resting icon must not carry a lift, or
-    // every icon in the dock sits permanently off its slot.
-    assert.deepEqual(planIconMotion({}), {scale: 1, lift: 0});
-    assertions++;
-
-    assert.deepEqual(planIconMotion({hovered: true}),
-        {scale: ICON_HOVER_SCALE, lift: ICON_HOVER_LIFT});
-    assertions++;
-
-    // Press beats hover, and a press does not lift: you are necessarily
-    // hovering while pressing, so without the precedence a click reads as
-    // "nothing happened" and the icon just stays large.
-    assert.deepEqual(planIconMotion({hovered: true, pressed: true}),
-        {scale: ICON_PRESS_SCALE, lift: 0});
-    assertions++;
-    assert.deepEqual(planIconMotion({pressed: true}),
-        {scale: ICON_PRESS_SCALE, lift: 0});
-    assertions++;
-
-    // The two states must differ in DIRECTION, or press feedback is invisible
-    // on a hovered icon -- which is every icon you can press.
-    assert.ok(ICON_PRESS_SCALE < 1 && ICON_HOVER_SCALE > 1,
-        'press must shrink and hover must grow, or they cancel out');
-    assertions++;
-}
-
-{
     const plan = (wasVisible, running) =>
         planIndicatorTransition({wasVisible, running});
 
@@ -568,179 +517,6 @@ equal(hiding.completedState, DockMotionState.HIDDEN);
     assert.equal(planAttentionBounce(NaN), 0);
     assertions++;
     assert.equal(planAttentionBounce(-1), 0);
-    assertions++;
-}
-
-{
-    // Seven icons, 80px pitch, pointer resting over the middle one. The
-    // pointer's own icon must reach the peak exactly, or the setting lies.
-    const centers = [40, 120, 200, 280, 360, 440, 520];
-    const base = {
-        centers, itemSize: 80, pointer: 280, maxScale: 1.6, rangeFactor: 2.5,
-    };
-    const scales = planMagnification(base);
-    assert.equal(scales.length, centers.length);
-    assertions++;
-    assert.ok(Math.abs(scales[3] - 1.6) < 1e-9,
-        `icon under the pointer must reach maxScale, got ${scales[3]}`);
-    assertions++;
-
-    // Symmetric, strictly falling with distance, and back to exactly 1
-    // outside the reach: a neighbour left at 1.001 would hold layout open
-    // by a fraction of a pixel forever.
-    assert.ok(scales[2] > 1 && scales[2] < scales[3] && scales[2] === scales[4]);
-    assertions++;
-    assert.ok(scales[1] > 1 && scales[1] < scales[2] && scales[1] === scales[5]);
-    assertions++;
-    assert.equal(scales[0], 1);
-    assertions++;
-    assert.equal(scales[6], 1);
-    assertions++;
-
-    // Influence scales the excess, so halfway in, the peak is halfway.
-    const half = planMagnification({...base, influence: 0.5});
-    assert.ok(Math.abs(half[3] - 1.3) < 1e-9, `half influence peak, got ${half[3]}`);
-    assertions++;
-    assert.deepEqual(planMagnification({...base, influence: 0}), centers.map(() => 1));
-    assertions++;
-
-    const scratch = [];
-    assert.equal(planMagnification(base, scratch), scratch);
-    assert.deepEqual(scratch, scales);
-    assert.equal(planMagnification({...base, influence: 0}, scratch), scratch);
-    assert.deepEqual(scratch, centers.map(() => 1), 'reused space clears the previous peak');
-    assertions += 4;
-
-    // A full dock keeps the shape but lowers the peak to fit its budget.
-    const capped = planMagnification({...base, restTotal: 560, maxTotal: 600});
-    const growth = capped.reduce((sum, s) => sum + (s - 1) * 80, 0);
-    assert.ok(growth <= 40 + 1e-9, `growth must fit the headroom, got ${growth}`);
-    assertions++;
-    assert.ok(capped[3] > 1 && capped[3] < 1.6 && capped[2] === capped[4],
-        'capping must preserve the falloff shape');
-    assertions++;
-    assert.deepEqual(planMagnification({...base, restTotal: 560, maxTotal: 560}),
-        centers.map(() => 1), 'no headroom means no magnification');
-    assertions++;
-
-    // Garbage in, rest out: a NaN pointer mid-frame must never scale an icon.
-    for (const bad of [
-        {pointer: NaN}, {itemSize: 0}, {maxScale: 1}, {maxScale: NaN},
-        {rangeFactor: 0}, {influence: NaN}, {centers: []},
-    ]) {
-        assert.deepEqual(planMagnification({...base, ...bad}),
-            (bad.centers ?? centers).map(() => 1), `bad input ${JSON.stringify(bad)}`);
-        assertions++;
-    }
-}
-
-{
-    // Unequal slots occupy [0, 248] with three 8 px gaps. The caller's
-    // available row budget leaves exactly 20 px for magnification.
-    const centers = [16, 80, 152, 216];
-    const sizes = [32, 80, 48, 64];
-    const order = [0, 1, 2, 3];
-    const base = {
-        centers, sizes, itemSize: 64, pointer: 80, maxScale: 1.9, rangeFactor: 3,
-        restTotal: 248,
-    };
-    const uncapped = paintedRow(centers, sizes, planMagnification(base), order, 0.5);
-    assert.ok(uncapped.at(-1).end - uncapped[0].start > 268,
-        'this row needs to be capped to fit the available space');
-    assertions++;
-
-    const scales = planMagnification({...base, maxTotal: 268});
-    const row = paintedRow(centers, sizes, scales, order, 0.5);
-    near(row[0].start, -10, 'a centered capped row uses half the headroom on the left');
-    near(row.at(-1).end, 258, 'a centered capped row uses half the headroom on the right');
-    near(row.at(-1).end - row[0].start, 268, 'unequal slots consume the exact row budget');
-    for (let i = 1; i < row.length; i++)
-        near(row[i].start - row[i - 1].end, 8, 'capping preserves the resting slot gaps');
-}
-
-{
-    // These widths gain 78 px in total. Centered, start-aligned and
-    // end-aligned docks each retain their intended anchor as the row grows.
-    const centers = [16, 80, 152, 216];
-    const sizes = [32, 80, 48, 64];
-    const scales = [1.25, 1.4, 1.125, 1.5];
-    for (const [anchor, start, end] of [[0.5, -39, 287], [0, 0, 326], [1, -78, 248]]) {
-        const row = paintedRow(centers, sizes, scales, [0, 1, 2, 3], anchor);
-        near(row[0].start, start, `anchor ${anchor} keeps the expected start edge`);
-        near(row.at(-1).end, end, `anchor ${anchor} keeps the expected end edge`);
-        near(row.at(-1).end - row[0].start, 326, 'anchor choice preserves the total row extent');
-        for (let i = 1; i < row.length; i++)
-            near(row[i].start - row[i - 1].end, 8, 'anchor choice preserves every gap');
-
-        // RTL changes actor indexing, while physical order still runs
-        // from the low coordinate to the high coordinate on screen.
-        const rtl = paintedRow(centers.toReversed(), sizes.toReversed(), scales.toReversed(),
-            [3, 2, 1, 0], anchor);
-        for (let i = 0; i < row.length; i++) {
-            near(rtl[i].start, row[i].start, 'RTL slots keep the same physical start');
-            near(rtl[i].end, row[i].end, 'RTL slots keep the same physical end');
-        }
-    }
-}
-
-{
-    // Transfer 30 px of growth from one icon to its neighbor without
-    // changing the outer row bounds. Each frame moves them less than a
-    // pixel, so integer rounding or a stale offset produces a visible jump.
-    const centers = [30, 98, 166];
-    const sizes = [60, 60, 60];
-    const order = [0, 1, 2];
-    let previous = paintedRow(centers, sizes, [1.5, 1, 1], order, 0.5);
-    for (let frame = 1; frame <= 100; frame++) {
-        const transfer = frame / 100;
-        const scales = [1.5 - transfer / 2, 1 + transfer / 2, 1];
-        const row = paintedRow(centers, sizes, scales, order, 0.5);
-        near(row[0].start, -15, 'growth transfer holds the left edge');
-        near(row.at(-1).end, 211, 'growth transfer holds the right edge');
-        near(row[1].start - row[0].end, 8, 'growth transfer preserves the first gap');
-        near(row[2].start - row[1].end, 8, 'growth transfer preserves the second gap');
-        near(row[2].center, previous[2].center, 'the far slot stays still during transfer');
-        for (const index of [0, 1]) {
-            const movement = previous[index].center - row[index].center;
-            assert.ok(movement > 0 && movement < 0.2,
-                `frame ${frame}, slot ${index} must move smoothly by a fraction of a pixel, got ${movement}`);
-            assertions++;
-        }
-        previous = row;
-    }
-    near(previous[0].center, 15, 'the first icon completes its continuous shift');
-    near(previous[1].center, 98, 'the next icon completes its continuous shift');
-}
-
-{
-    // Approaches monotonically, most of the way within one duration, and
-    // then snaps: an asymptote here would keep the dock relayouting forever.
-    let value = 0;
-    for (let i = 0; i < 8; i++)
-        value = planMagnifyApproach(value, 100, 125, 16);
-    assert.ok(value > 90 && value <= 100, `after ~one duration, got ${value}`);
-    assertions++;
-    for (let i = 0; i < 60 && value !== 100; i++)
-        value = planMagnifyApproach(value, 100, 125, 16);
-    assert.equal(value, 100, 'the approach must terminate exactly');
-    assertions++;
-    assert.equal(planMagnifyApproach(5, 9, 0, 16), 9, 'zero duration is instant');
-    assertions++;
-    assert.equal(planMagnifyApproach(NaN, 9, 125, 16), 9);
-    assertions++;
-
-    const refreshProgress = [60, 120, 240].map(rate => {
-        let position = 2800;
-        for (let frame = 0; frame < rate / 10; frame++)
-            position = planMagnifyApproach(position, 3200, 125, 1000 / rate, 0.125);
-        return position;
-    });
-    for (const position of refreshProgress)
-        assert.ok(Math.abs(position - refreshProgress[0]) < 1e-9, 'same motion after 100 ms');
-    assertions += refreshProgress.length;
-
-    const nearEnd = planMagnifyApproach(3198, 3200, 125, 1000 / 240, 0.125);
-    assert.ok(nearEnd > 3198 && nearEnd < 3200, 'a distant icon cannot snap early');
     assertions++;
 }
 

@@ -1,20 +1,17 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
 import {
-    Clutter,
     Gio,
     GLib,
     Meta,
     Shell,
 } from './dependencies/gi.js';
 
-import {
-    Main,
-    WorkspaceSwitcherPopup,
-} from './dependencies/shell/ui.js';
+import {Main} from './dependencies/shell/ui.js';
 
 import {Docking, Utils} from './imports.js';
-import {LifecycleState, runCleanupTasks} from './lifecycle.js';
+import {runCleanupTasks, startFeature} from './lifecycle.js';
+import {HeldSuper} from './superKey.js';
 
 const NUM_HOTKEYS = 10;
 
@@ -25,139 +22,10 @@ const SHELL_HOT_KEYS = Object.freeze({
     'open-new-window-application-': '_openNewApplicationWindow',
 });
 
-const ScrollAction = Object.freeze({
-    DO_NOTHING: 0,
-    CYCLE_WINDOWS: 1,
-    SWITCH_WORKSPACE: 2,
-});
-
 const Labels = Object.freeze({
     ISOLATION: Symbol('isolation'),
     ISOLATION_SIGNALS: Symbol('isolation-signals'),
-    WORKSPACE_SWITCH_SCROLL: Symbol('workspace-switch-scroll'),
 });
-
-/**
- * Per-dock scroll-to-switch-workspace handler.
- */
-export class WorkspaceScrollController {
-    constructor(dock) {
-        this._dock = dock;
-        this._signalsHandler = new Utils.GlobalSignalsHandler();
-        this._deadTimeId = 0;
-        this._workspaceSwitcherPopup = null;
-    }
-
-    sync() {
-        const enabled = Docking.DockManager.settings.scrollAction ===
-            ScrollAction.SWITCH_WORKSPACE;
-        if (enabled)
-            this._enable();
-        else
-            this._disable();
-    }
-
-    _enable() {
-        this._signalsHandler.removeWithLabel(Labels.WORKSPACE_SWITCH_SCROLL);
-        this._signalsHandler.addWithLabel(Labels.WORKSPACE_SWITCH_SCROLL,
-            this._dock._box, 'scroll-event', (_actor, event) => this._onScrollEvent(event));
-    }
-
-    _disable() {
-        this._signalsHandler.removeWithLabel(Labels.WORKSPACE_SWITCH_SCROLL);
-        if (this._deadTimeId) {
-            GLib.source_remove(this._deadTimeId);
-            this._deadTimeId = 0;
-        }
-    }
-
-    _onScrollEvent(event) {
-        if (Main.overview.visible)
-            return Clutter.EVENT_PROPAGATE;
-
-        const activeWs = global.workspace_manager.get_active_workspace();
-        let direction = null;
-
-        let prevDirection, nextDirection;
-        if (global.workspace_manager.layout_columns > global.workspace_manager.layout_rows) {
-            prevDirection = Meta.MotionDirection.UP;
-            nextDirection = Meta.MotionDirection.DOWN;
-        } else {
-            prevDirection = Meta.MotionDirection.LEFT;
-            nextDirection = Meta.MotionDirection.RIGHT;
-        }
-
-        switch (event.get_scroll_direction()) {
-        case Clutter.ScrollDirection.UP:
-            direction = prevDirection;
-            break;
-        case Clutter.ScrollDirection.DOWN:
-            direction = nextDirection;
-            break;
-        case Clutter.ScrollDirection.SMOOTH: {
-            const [, dy] = event.get_scroll_delta();
-            if (dy < 0)
-                direction = prevDirection;
-            else if (dy > 0)
-                direction = nextDirection;
-            break;
-        }
-        }
-
-        if (!direction)
-            return Clutter.EVENT_PROPAGATE;
-
-        if (this._deadTimeId)
-            return Clutter.EVENT_PROPAGATE;
-
-        this._deadTimeId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
-            this._deadTimeId = 0;
-            return GLib.SOURCE_REMOVE;
-        });
-
-        const ws = activeWs.get_neighbor(direction);
-        if (!Main.wm._workspaceSwitcherPopup) {
-            Main.wm._workspaceSwitcherPopup =
-                new WorkspaceSwitcherPopup.WorkspaceSwitcherPopup();
-            this._workspaceSwitcherPopup = Main.wm._workspaceSwitcherPopup;
-
-            this._signalsHandler.add(Main.wm._workspaceSwitcherPopup, 'destroy', actor => {
-                this._workspaceSwitcherPopup = null;
-                if (Main.wm._workspaceSwitcherPopup === actor)
-                    delete Main.wm._workspaceSwitcherPopup;
-            });
-        }
-        Main.wm._workspaceSwitcherPopup.reactive = false;
-        Main.wm.actionMoveWorkspace(ws);
-
-        if (!Main.overview.visible)
-            Main.wm._workspaceSwitcherPopup.display(ws.index());
-
-        return Clutter.EVENT_STOP;
-    }
-
-    destroyPopup() {
-        this._workspaceSwitcherPopup?.destroy();
-        this._workspaceSwitcherPopup = null;
-    }
-
-    destroy() {
-        const errors = runCleanupTasks([
-            ['workspace scroll signals', () => this._signalsHandler?.destroy()],
-            ['workspace switch timeout', () => {
-                if (this._deadTimeId) {
-                    GLib.source_remove(this._deadTimeId);
-                    this._deadTimeId = 0;
-                }
-            }],
-            ['workspace switcher popup', () => this.destroyPopup()],
-        ], (error, operation) => logError(error, `Destroying workspace scroll ${operation}`));
-
-        this._signalsHandler = null;
-        this._dock = null;
-        return errors;
-    }
-}
 
 const comparableShortcut = shortcut => shortcut.toLowerCase()
     .replace(/<(control|primary)>/, '<ctrl>')
@@ -174,17 +42,10 @@ export class KeyboardShortcuts {
         this._overlayTimeouts = new Map();
         this._hotKeysEnabled = false;
         this._shortcutIsSet = false;
-        this._lifecycle = new LifecycleState(
-            'keyboard shortcuts',
-            () => this._cleanup(),
-            (error, operation) => logError(error, `Destroying ${operation}`));
+        this._heldSuper = null;
     }
 
     enable() {
-        this._lifecycle.enable(() => this._initialize());
-    }
-
-    _initialize() {
         const {settings} = Docking.DockManager;
         this._signalsHandler = new Utils.GlobalSignalsHandler();
         if (settings.hotKeys)
@@ -202,18 +63,18 @@ export class KeyboardShortcuts {
         ]);
 
         this._optionalNumberOverlay();
+        this._addKeybinding('launcher-shortcut', () => this._toggleLauncher(),
+            Shell.ActionMode.POPUP);
     }
 
     destroy() {
-        return this._lifecycle.destroy();
-    }
-
-    _cleanup() {
         return runCleanupTasks([
+            ['held Super key', () => this._followSuper(false)],
             ['number overlays', () => {
-                for (const sourceId of this._overlayTimeouts.values())
-                    GLib.source_remove(sourceId);
-                this._overlayTimeouts.clear();
+                for (const dock of [...this._overlayTimeouts.keys()]) {
+                    this._endOverlayTimeout(dock);
+                    this._endOverlay(dock);
+                }
             }],
             ['keybindings', () => this._removeRegisteredKeybindings()],
             ['Shell keybindings', () => this._returnShellHotKeys()],
@@ -222,12 +83,26 @@ export class KeyboardShortcuts {
             logError(error, `Destroying keyboard shortcuts ${operation}`));
     }
 
-    _addKeybinding(name, callback) {
+    _addKeybinding(name, callback, otherModes = Shell.ActionMode.NONE) {
         this._registeredKeybindings.add(name);
         Main.wm.addKeybinding(name, Docking.DockManager.settings,
             Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
-            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW | otherModes,
             callback);
+    }
+
+    // The dock the user looks at, where the pointer is.
+    get _dockInUse() {
+        const manager = Docking.DockManager.getDefault();
+        const monitor = Main.layoutManager.findMonitorForPoint(...global.get_pointer());
+        return manager.getDockByMonitor(monitor?.index) ?? manager.mainDock;
+    }
+
+    // The same key closes the launcher, and does nothing over another menu.
+    _toggleLauncher() {
+        const manager = Docking.DockManager.getDefault();
+        if (Main.actionMode !== Shell.ActionMode.POPUP || manager.appLauncher?.isOpen)
+            manager.toggleLauncher(this._dockInUse);
     }
 
     _removeRegisteredKeybindings(filter = () => true) {
@@ -251,10 +126,7 @@ export class KeyboardShortcuts {
             for (let i = 0; i < NUM_HOTKEYS; i++) {
                 const appNum = i;
                 this._addKeybinding(key + (i + 1), () => {
-                    // The dock the user looks at, where the pointer is.
-                    const manager = Docking.DockManager.getDefault();
-                    const monitor = Main.layoutManager.findMonitorForPoint(...global.get_pointer());
-                    const dock = manager.getDockByMonitor(monitor?.index) ?? manager.mainDock;
+                    const dock = this._dockInUse;
                     dock._activateApp(appNum);
                     this._showOverlay([dock]);
                 });
@@ -295,7 +167,7 @@ export class KeyboardShortcuts {
     }
 
     _disableHotKeys() {
-        const errors = this._removeRegisteredKeybindings(name => name !== 'shortcut');
+        const errors = this._removeRegisteredKeybindings(name => name.startsWith('app-'));
         this._returnShellHotKeys();
         if (!this._hotKeysEnabled && errors.length === 0)
             return;
@@ -307,9 +179,7 @@ export class KeyboardShortcuts {
 
     _optionalNumberOverlay() {
         const {settings} = Docking.DockManager;
-        if (settings.hotKeys &&
-            (settings.hotkeysOverlay || settings.hotkeysShowDock))
-            this._enableExtraShortcut();
+        this._checkHotkeysOptions();
 
         this._signalsHandler.add([
             settings,
@@ -334,6 +204,46 @@ export class KeyboardShortcuts {
             this._enableExtraShortcut();
         else
             this._disableExtraShortcut();
+
+        this._followSuper(settings.hotKeys && settings.hotkeysOverlay);
+    }
+
+    // The numbers show on the dock in use for as long as Super is held.
+    _followSuper(follow) {
+        if (!follow) {
+            this._heldSuper?.destroy();
+            this._heldSuper = null;
+            return;
+        }
+
+        let dock = null;
+        this._heldSuper ??= new HeldSuper({
+            onHeld: () => {
+                dock = this._dockInUse;
+                this._endOverlayTimeout(dock);
+                dock.dash.toggleNumberOverlay(true);
+                if (Docking.DockManager.settings.hotkeysShowDock && !dock._monitor.inFullscreen)
+                    dock.dash.holdVisible(this);
+            },
+            onReleased: () => {
+                this._endOverlayTimeout(dock);
+                dock.dash.toggleNumberOverlay(false);
+                dock.dash.releaseVisible(this);
+                dock = null;
+            },
+        });
+    }
+
+    _endOverlayTimeout(dock) {
+        const sourceId = this._overlayTimeouts.get(dock);
+        if (sourceId)
+            GLib.source_remove(sourceId);
+        this._overlayTimeouts.delete(dock);
+    }
+
+    _endOverlay(dock) {
+        dock.dash.toggleNumberOverlay(false);
+        dock._updateDashVisibility();
     }
 
     _enableExtraShortcut() {
@@ -359,18 +269,12 @@ export class KeyboardShortcuts {
             if (settings.hotkeysOverlay)
                 dock.dash.toggleNumberOverlay(true);
 
-            const existingId = this._overlayTimeouts.get(dock);
-            if (existingId) {
-                GLib.source_remove(existingId);
-                this._overlayTimeouts.delete(dock);
-            }
-
+            this._endOverlayTimeout(dock);
             const timeout = settings.shortcutTimeout * 1000;
             const sourceId = GLib.timeout_add(
                 GLib.PRIORITY_DEFAULT, timeout, () => {
                     this._overlayTimeouts.delete(dock);
-                    dock.dash.toggleNumberOverlay(false);
-                    dock._updateDashVisibility();
+                    this._endOverlay(dock);
                     return GLib.SOURCE_REMOVE;
                 });
             this._overlayTimeouts.set(dock, sourceId);
@@ -395,17 +299,9 @@ export class WorkspaceIsolation {
     constructor() {
         this._signalsHandler = null;
         this._injectionsHandler = null;
-        this._lifecycle = new LifecycleState(
-            'workspace isolation',
-            () => this._cleanup(),
-            (error, operation) => logError(error, `Destroying ${operation}`));
     }
 
     enable() {
-        this._lifecycle.enable(() => this._initialize());
-    }
-
-    _initialize() {
         const {settings} = Docking.DockManager;
 
         this._signalsHandler = new Utils.GlobalSignalsHandler();
@@ -434,7 +330,10 @@ export class WorkspaceIsolation {
 
     _enable() {
         this._disable();
+        startFeature('workspace isolation', () => this._isolate(), () => this._disable());
+    }
 
+    _isolate() {
         const queueAll = () => {
             for (const dock of Docking.DockManager.allDocks)
                 dock.dash._queueRedisplay();
@@ -470,28 +369,14 @@ export class WorkspaceIsolation {
             IsolatedOverview);
     }
 
-    _disable(bestEffort = false) {
-        const errors = runCleanupTasks([
-            ['isolation display/window-manager signals', () =>
-                this._signalsHandler?.removeWithLabel(Labels.ISOLATION_SIGNALS)],
-            ['activation injection', () =>
-                this._injectionsHandler?.removeWithLabel(Labels.ISOLATION)],
-        ], (error, operation) =>
-            logError(error, `Disabling workspace isolation ${operation}`));
-
-        if (!bestEffort && errors.length)
-            throw errors[0].error;
-        return errors;
+    _disable() {
+        this._signalsHandler.removeWithLabel(Labels.ISOLATION_SIGNALS);
+        this._injectionsHandler.removeWithLabel(Labels.ISOLATION);
     }
 
     destroy() {
-        return this._lifecycle.destroy();
-    }
-
-    _cleanup() {
         return runCleanupTasks([
-            ['isolation state', () => this._disable(true)],
-            ['isolation settings signals', () => this._signalsHandler?.destroy()],
+            ['isolation signals', () => this._signalsHandler?.destroy()],
             ['isolation injections', () => this._injectionsHandler?.destroy()],
         ], (error, operation) =>
             logError(error, `Destroying workspace isolation ${operation}`));
