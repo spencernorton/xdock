@@ -3,15 +3,23 @@
 import Gvc from 'gi://Gvc';
 import * as Volume from 'resource:///org/gnome/shell/ui/status/volume.js';
 
-import {Clutter, Gio, GLib, Shell} from './dependencies/gi.js';
+import {Atk, Clutter, Gio, GLib, Shell} from './dependencies/gi.js';
+import {Extension} from './dependencies/shell/extensions/extension.js';
 import {Main} from './dependencies/shell/ui.js';
 import {Docking} from './imports.js';
+
+const {gettext: __} = Extension;
 
 const VOLUME_STEP = 0.05;
 const DWELL_US = 200_000;
 const GESTURE_GAP_US = 200_000;
 // Require |dy| >= 2 * |dx| (~26.6 deg of vertical) to reject horizontal/diagonal swipes.
 const VERTICAL_SLOPE = 2;
+
+const KEY_STEPS = new Map([
+    [Clutter.KEY_plus, 1], [Clutter.KEY_KP_Add, 1],
+    [Clutter.KEY_minus, -1], [Clutter.KEY_KP_Subtract, -1],
+]);
 
 const VOLUME_ICONS = [
     'audio-volume-muted-symbolic',
@@ -171,6 +179,46 @@ function showVolumeOsd(icon, level, muted, mixer, maxNorm) {
         monitor, new Gio.ThemedIcon({name: VOLUME_ICONS[idx]}), icon.app.get_name(), level, maxLevel);
 }
 
+/**
+ * @param {object} icon the icon of the app
+ * @param {number} steps how much louder, below zero for quieter
+ * @returns {object|null} the new level, or null for an app without sound
+ */
+function changeVolume(icon, steps) {
+    const mixer = mixerControlGetter ? mixerControlGetter() : Volume.getMixerControl();
+    if (!mixer || mixer.get_state() !== Gvc.MixerControlState.READY)
+        return null;
+    const maxNorm = mixer.get_vol_max_norm();
+    const streams = maxNorm > 0 ? findAppStreams(icon, mixer) : [];
+    if (!streams.length)
+        return null;
+
+    const result = applyVolumeDelta(streams, steps * VOLUME_STEP * maxNorm, maxNorm);
+    showVolumeOsd(icon, result.level, result.muted, mixer, maxNorm);
+    return result;
+}
+
+/**
+ * Plus and minus do the same for the icon that has the keyboard, and a screen
+ * reader says the new level.
+ *
+ * @param {object} icon the icon of the app
+ * @param {Clutter.Event} event the key press
+ */
+export function handleIconKey(icon, event) {
+    const steps = KEY_STEPS.get(event.get_key_symbol());
+    const result = steps ? changeVolume(icon, steps) : null;
+    if (!result)
+        return Clutter.EVENT_PROPAGATE;
+
+    if (Atk.Live) {
+        // Translators: an app and how loud it is now, for screen readers.
+        icon.get_accessible().emit('notification', __('%s, volume %d%%').format(
+            icon.app.get_name(), Math.round(result.level * 100)), Atk.Live.ASSERTIVE);
+    }
+    return Clutter.EVENT_STOP;
+}
+
 export function handleIconScroll(icon, event) {
     if (event.get_flags() & Clutter.EventFlags.FLAG_POINTER_EMULATED)
         return Clutter.EVENT_PROPAGATE;
@@ -209,15 +257,5 @@ export function handleIconScroll(icon, event) {
     if (scroll.steps === 0)
         return Clutter.EVENT_STOP;
 
-    const mixer = mixerControlGetter ? mixerControlGetter() : Volume.getMixerControl();
-    if (!mixer || mixer.get_state() !== Gvc.MixerControlState.READY)
-        return Clutter.EVENT_PROPAGATE;
-    const maxNorm = mixer.get_vol_max_norm();
-    const streams = maxNorm > 0 ? findAppStreams(icon, mixer) : [];
-    if (!streams.length)
-        return Clutter.EVENT_PROPAGATE;
-
-    const {level, muted} = applyVolumeDelta(streams, scroll.steps * VOLUME_STEP * maxNorm, maxNorm);
-    showVolumeOsd(icon, level, muted, mixer, maxNorm);
-    return Clutter.EVENT_STOP;
+    return changeVolume(icon, scroll.steps) ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;
 }

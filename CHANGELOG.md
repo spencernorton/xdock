@@ -8,7 +8,7 @@ All notable changes to XDock are documented here.
 - The launcher opens on Home, with your pinned and your recent apps, and shows the name under every icon.
 - A key of your choice opens and closes the launcher, on the monitor under the pointer. It is off until you set one, in Settings under Keyboard, View and Customize Shortcuts, where the package lists it.
 - Hold Super for half a second and the icons show their numbers. Letting go hides them, and the overview stays closed.
-- Scrolling over an icon changes the volume of that app and shows the new level. Sideways and stray scrolling do nothing, and neither does an app without sound. It can cycle through the windows of the app instead, or do nothing.
+- Scrolling over an icon changes the volume of that app and shows the new level. Sideways and stray scrolling do nothing, and neither does an app without sound. With the keyboard on an icon, plus and minus do the same. It can cycle through the windows of the app instead, or do nothing.
 - An app that keeps running without a window has a small, faint dot, and its menu can stop it.
 - Search finds the app you mean first. It uses GNOME's own search, then puts names before keywords, and forgives typing mistakes. It also finds actions such as Lock Screen, pages of Settings, and the answer to a sum. Apps never wait for those, and a late answer never changes what Enter opens.
 - Typing always reaches the search field, New Window closes the launcher, and an app that cannot open a second window no longer offers it.
@@ -25,6 +25,7 @@ All notable changes to XDock are documented here.
 - Escape in the launcher ends the innermost thing first: a menu, a drawer that is being named, then the launcher itself.
 - Counters, progress bars and quick actions stay when an app closes one of its connections. A counter goes when its app has gone. Do Not Disturb hides counters, holds requests for attention back until it ends, and keeps progress and quick actions.
 - Screen readers hear the unread count, the progress and the number key of an app.
+- The arrow keys move along the dock on GNOME 51 too.
 - The hidden close button of a window preview no longer reacts to a click.
 - Other extensions can ask where the docks are and show one, see `docs/interface.md`.
 - Turning the dock off no longer undoes a change that another extension made to the same GNOME Shell function while the dock was on.

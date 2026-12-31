@@ -2,6 +2,7 @@ prefs.js
 docking.js
 overviewIntegration.js
 appIcons.js
+appVolume.js
 appLauncher.js
 notificationBadge.js
 locations.js

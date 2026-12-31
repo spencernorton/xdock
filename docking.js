@@ -1061,7 +1061,10 @@ const XDock = GObject.registerClass({
 
     // Optional features to be enabled only for the main Dock
     _enableExtraFeatures() {
-        // Restore dash accessibility
+        // Restore dash accessibility. GNOME 51 moves the focus with a key
+        // controller on the group, and only a reactive actor gets keys.
+        if (Clutter.KeyController)
+            this.dash.reactive = true;
         startFeature('its place in Ctrl+Alt+Tab', () => Main.ctrlAltTabManager.addGroup(
             // Translators: the name of the dock where Ctrl+Alt+Tab lists it.
             this.dash, __('Dock'), 'user-bookmarks-symbolic',

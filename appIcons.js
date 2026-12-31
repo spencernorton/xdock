@@ -49,7 +49,7 @@ import {
     triggerLaunchBounce,
 } from './iconMotion.js';
 import {refinePopupMotion} from './popupMenuMotion.js';
-import {handleIconScroll, trackIconHover} from './appVolume.js';
+import {handleIconKey, handleIconScroll, trackIconHover} from './appVolume.js';
 
 // Use __ () and N__() for the extension gettext domain, and reuse
 // the shell domain with the default _() and N_()
@@ -300,6 +300,9 @@ export const DockAbstractAppIcon = GObject.registerClass({
         this._signalsHandler.add(this, 'notify::hover', () => this._updateIconMotion());
         this._signalsHandler.add(this, 'notify::hover', () => trackIconHover(this));
         this._signalsHandler.add(this, 'notify::pressed', () => this._updateIconMotion());
+        this._signalsHandler.add(this, 'key-press-event', (_icon, event) =>
+            Docking.DockManager.settings.scrollAction === scrollAction.CHANGE_VOLUME
+                ? handleIconKey(this, event) : Clutter.EVENT_PROPAGATE);
 
         [
             'running-indicator-style',
