@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Clocks
+Icon=preferences-system-time
+Exec=/usr/bin/true

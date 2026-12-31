@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Apple Music
+GenericName=Music Player
+Keywords=stream;library;
+Comment=Listen to music
+Exec=/usr/bin/true apple-music
+Icon=applications-utilities-symbolic

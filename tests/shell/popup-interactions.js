@@ -276,13 +276,19 @@ export async function run() {
         check(first === picked || first.contains(picked), 'helper must not intercept grid picking');
 
         launcher._showHoverLabel(first);
-        check(launcher._hoverLabel.visible, 'label must show');
+        check(!launcher._hoverLabel.visible, 'an uncut name needs no floating label');
+        first._content.name.text = first.app.get_name().repeat(12);
+        await wait(100);
+        launcher._showHoverLabel(first);
+        check(launcher._hoverLabel.visible, 'a cut name must show a label');
         const adjustment = launcher._scrollView.vadjustment;
         check(adjustment.upper > adjustment.page_size, 'fixture must scroll');
         adjustment.value = 80;
         check(!launcher._hoverLabel.visible, 'scroll must hide the floating label');
         adjustment.value = 0;
         launcher._showHoverLabel(first);
+        check(launcher._hoverLabel.visible, 'label must return after scrolling');
+        first._content.name.text = first.app.get_name();
         launcher._menu.close(0);
         check(!launcher._hoverLabel.visible, 'native close must hide the floating label');
         result.labels = 'pass';
@@ -342,6 +348,7 @@ export async function run() {
         await checkDrawerRows(launcher, open);
         result.drawerRows = 'pass';
 
+        launcher._selectDrawer(launcher._drawerList.get_last_child()._drawerId);
         const drawerId = launcher._drawers.create('Drop Animation Test');
         const accessibility = St.ReducedMotion
             ? new Gio.Settings({schema_id: 'org.gnome.desktop.a11y.interface'}) : null;

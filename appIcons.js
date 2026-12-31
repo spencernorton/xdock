@@ -1,6 +1,7 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
 import {
+    Atk,
     Clutter,
     Gio,
     GLib,
@@ -101,6 +102,7 @@ let recentlyClickedApp = null;
 let recentlyClickedAppWindows = null;
 let recentlyClickedAppIndex = 0;
 let recentlyClickedAppMonitor = -1;
+let recentlyClickedAppWorkspace = null;
 
 export function resetRecentlyClickedApp() {
     if (recentlyClickedAppLoopId > 0)
@@ -110,6 +112,7 @@ export function resetRecentlyClickedApp() {
     recentlyClickedAppWindows = null;
     recentlyClickedAppIndex = 0;
     recentlyClickedAppMonitor = -1;
+    recentlyClickedAppWorkspace = null;
 }
 
 /**
@@ -248,12 +251,19 @@ export const DockAbstractAppIcon = GObject.registerClass({
         this._numberOverlayLabel = null;
 
         const {notificationsMonitor} = Docking.DockManager.getDefault();
+        // Without such windows the request came from the app itself, and the
+        // indicator follows that one.
+        this._signalsHandler.add(notificationsMonitor, 'state-changed', () => {
+            if (this._urgentWindows.size)
+                this._updateUrgentWindows();
+        });
 
         this.connect('notify::urgent', () => {
             // Bounces the floating clone (see FloatLayer), so the hop clears
             // the dock edge instead of being cropped by it, and the indicator
             // dots stay put under the icon the way a dock's do.
             this._signalsHandler.removeWithLabel(Labels.URGENT_WINDOWS);
+            this._updateAccessibleName();
             if (this.urgent) {
                 if (Docking.DockManager.settings.danceUrgentApplications &&
                     notificationsMonitor.enabled && this._ensureFloat())
@@ -263,6 +273,14 @@ export const DockAbstractAppIcon = GObject.registerClass({
                     const urgentWindows = this.getInterestingWindows();
                     urgentWindows.forEach(w => (w._manualUrgency = true));
                     this._updateUrgentWindows(urgentWindows);
+                }
+
+                // Announce only from the main dock so multi-monitor docks do
+                // not repeat the same urgent app to screen readers.
+                const {mainDock} = Docking.DockManager.getDefault();
+                if (Atk.Live && this.monitorIndex === mainDock?.monitorIndex) {
+                    this.get_accessible().emit('notification',
+                        this.accessibleName, Atk.Live.ASSERTIVE);
                 }
             } else if (this._floatClone) {
                 this.iconAnimator.removeAnimation(this._floatClone, 'bounce');
@@ -275,6 +293,12 @@ export const DockAbstractAppIcon = GObject.registerClass({
             }
         });
         this.notify('urgent');
+        // DashItemContainer.setLabelText overwrites accessible_name with the
+        // plain app name after construction; recompose once mapped.
+        this._signalsHandler.add(this, 'notify::mapped', () => {
+            if (this.mapped)
+                this._updateAccessibleName();
+        });
 
         // Hover and press feedback transforms this.icon._iconBin (non-reactive
         // child) so picking stays anchored where layout puts the button.
@@ -293,13 +317,14 @@ export const DockAbstractAppIcon = GObject.registerClass({
                 `changed::${key}`, () => {
                     this._indicator.destroy();
                     this._indicator = new AppIconIndicators.AppIconIndicator(this);
+                    this._updateAccessibleName();
                 }
             );
         });
 
         this._signalsHandler.add(notificationsMonitor, 'state-changed', () => {
-            this._indicator.destroy();
-            this._indicator = new AppIconIndicators.AppIconIndicator(this);
+            this._indicator.syncNotificationsState();
+            this._updateAccessibleName();
         });
 
         this._updateState();
@@ -665,6 +690,8 @@ export const DockAbstractAppIcon = GObject.registerClass({
 
     _onDestroy() {
         this._floatGone = true;
+        this._indicator?.destroy();
+        this._indicator = null;
         this._cancelIconGeometryLater();
         this._hoverLastTime = 0;
         this._hoverTimeline?.stop();
@@ -801,7 +828,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
         if (interestingWindows === undefined)
             interestingWindows = this.getInterestingWindows();
         interestingWindows.filter(isWindowUrgent).forEach(win => this._addUrgentWindow(win));
-        this.urgent = !!this._urgentWindows.size;
+        this.urgent = !!this._urgentWindows.size && !isDoNotDisturb();
     }
 
     _onWindowDemandsAttention(window) {
@@ -825,8 +852,10 @@ export const DockAbstractAppIcon = GObject.registerClass({
             return;
         }
 
+        // Under Do Not Disturb a click still goes to this window first.
         this._urgentWindows.add(window);
-        this.urgent = true;
+        if (!isDoNotDisturb())
+            this.urgent = true;
 
         const onDemandsAttentionChanged = () => {
             if (!isWindowUrgent(window))
@@ -963,9 +992,14 @@ export const DockAbstractAppIcon = GObject.registerClass({
                     const position = Utils.getPosition();
                     const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
                     const isHorizontal = position === St.Side.TOP || position === St.Side.BOTTOM;
-                    // If horizontal also remove the height of the dash
                     const {dockFixed: fixedDock} = Docking.DockManager.settings;
-                    const additionalMargin = isHorizontal && !fixedDock ? Main.overview.dash.height : 0;
+                    const dock = Docking.DockManager.getDefault().getDockByMonitor(monitorIndex);
+                    const dockHeight = dock?._box?.height || dock?.dash?.height || dock?.height || 0;
+                    const dockWidth = dock?._box?.width || dock?.dash?.width || dock?.width || 0;
+                    // When the dock does not reserve struts, subtract its own
+                    // thickness from the work area along the side it occupies.
+                    const additionalHeight = isHorizontal && !fixedDock ? dockHeight : 0;
+                    const additionalWidth = !isHorizontal && !fixedDock ? dockWidth : 0;
                     // Measure the theme's margins, not a previous opening's
                     // clearance (below).
                     this._menu.actor.style = null;
@@ -973,9 +1007,13 @@ export const DockAbstractAppIcon = GObject.registerClass({
                     const clearance = this._magnifiedClearance();
                     const verticalMargins = this._menu.actor.margin_top + this._menu.actor.margin_bottom +
                         (isHorizontal ? clearance : 0);
-                    const maxMenuHeight = workArea.height - additionalMargin - verticalMargins;
+                    const horizontalMargins = this._menu.actor.margin_left +
+                        this._menu.actor.margin_right + (isHorizontal ? 0 : clearance);
+                    const maxMenuHeight = Math.max(0, workArea.height - additionalHeight - verticalMargins);
+                    const maxMenuWidth = Math.min(400, Math.round(
+                        Math.max(0, workArea.width - additionalWidth - horizontalMargins) / scaleFactor));
                     // Also set a max width to the menu, so long labels (long windows title) get truncated
-                    this._clearMagnifiedIcon(this._menu.actor, 'max-width: 400px; ' +
+                    this._clearMagnifiedIcon(this._menu.actor, `max-width: ${maxMenuWidth}px; ` +
                         `max-height: ${Math.round(maxMenuHeight / scaleFactor)}px;`, clearance);
                 }
             });
@@ -1327,6 +1365,7 @@ export const DockAbstractAppIcon = GObject.registerClass({
     setNumberOverlay(number) {
         this._numberOverlayOrder = number;
         this._numberOverlayLabel?.set_text(number.toString());
+        this._updateAccessibleName();
     }
 
     toggleNumberOverlay(activate) {
@@ -1337,6 +1376,23 @@ export const DockAbstractAppIcon = GObject.registerClass({
         } else {
             this._numberOverlayBin?.hide();
         }
+        this._updateAccessibleName();
+    }
+
+    get overlayNumber() {
+        if (!this._numberOverlayBin?.visible)
+            return -1;
+        return this._numberOverlayOrder;
+    }
+
+    _updateAccessibleName() {
+        updateIconAccessibleName({
+            icon: this,
+            overlayNumber: this.overlayNumber,
+            indicatorCount: this._indicator?.notificationsCount,
+            progress: this._indicator?.progress,
+            urgent: this.urgent,
+        });
     }
 
     _minimizeWindow(param) {
@@ -1407,14 +1463,17 @@ export const DockAbstractAppIcon = GObject.registerClass({
 
         // If there isn't already a list of windows for the current app,
         // or the stored list is outdated, use the current windows list.
-        const monitorIsolation = Docking.DockManager.settings.isolateMonitors;
+        const {isolateMonitors, isolateWorkspaces} = Docking.DockManager.settings;
+        const activeWorkspace = global.workspace_manager.get_active_workspace();
         if (!recentlyClickedApp ||
             recentlyClickedApp.get_id() !== this.app.get_id() ||
             recentlyClickedAppWindows.length !== appWindows.length ||
-            (recentlyClickedAppMonitor !== this.monitorIndex && monitorIsolation)) {
+            (recentlyClickedAppMonitor !== this.monitorIndex && isolateMonitors) ||
+            (recentlyClickedAppWorkspace !== activeWorkspace && isolateWorkspaces)) {
             recentlyClickedApp = this.app;
             recentlyClickedAppWindows = appWindows;
             recentlyClickedAppMonitor = this.monitorIndex;
+            recentlyClickedAppWorkspace = activeWorkspace;
             recentlyClickedAppIndex = 0;
         }
 
@@ -1679,7 +1738,7 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
                 const item = this._appendMenuItem(appInfo.get_action_name(action));
                 item.sensitive = !appInfo.busy;
                 item.connect('activate', (emitter, event) => {
-                    app.launch_action(action, event.get_time(), -1);
+                    app.launch_action(action, event?.get_time() ?? global.get_current_time(), -1);
                     this.emit('activate-window', null);
                 });
             }
@@ -1756,7 +1815,7 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
                     dynamicAnchor ??= sep;
                     const item = this._appendMenuItem(_('App Details'));
                     item.connect('activate', (_, event) => {
-                        snapStore.activate_full(-1, event.get_time());
+                        snapStore.activate_full(-1, event?.get_time() ?? global.get_current_time());
                         Util.spawnApp(
                             [...snapStore.appInfo.get_commandline().split(' '), snapName]);
                         Main.overview.hide();
@@ -1873,6 +1932,10 @@ export const DockAppIconMenu = class DockAppIconMenu extends PopupMenu.PopupMenu
         }
     }
 };
+
+function isDoNotDisturb() {
+    return Docking.DockManager.getDefault().notificationsMonitor.dndMode;
+}
 
 /**
  * @param w
@@ -2156,4 +2219,56 @@ export function itemPlaceLabel() {
     // against its icon.
     return [Math.round(x), Math.round(y)];
     /* eslint-enable no-invalid-this */
+}
+
+/**
+ * Compose the accessible name of an app icon in one place from the app name,
+ * optional hot-key overlay number, urgency, unread notification count and
+ * progress percentage.
+ *
+ * @param {object} params
+ * @param {St.Widget} params.icon icon actor whose accessible name is updated
+ * @param {number} [params.overlayNumber] visible hot-key overlay number, or -1
+ * @param {number} [params.indicatorCount] unread notifications count
+ * @param {number} [params.progress] progress in [0, 1], or -1 when hidden
+ * @param {boolean} [params.urgent] whether the app requests attention
+ */
+export function updateIconAccessibleName({
+    icon,
+    overlayNumber = -1,
+    indicatorCount = 0,
+    progress = -1,
+    urgent = icon?.urgent,
+}) {
+    let accessibleName = icon?.app?.get_name();
+    if (!accessibleName)
+        return;
+
+    if (overlayNumber >= 0) {
+        // Translators: This is the name of a dash item while the number
+        // overlay is shown; %d is the hot-key number and %s is the app name.
+        accessibleName = __('%d: %s').format(overlayNumber, accessibleName);
+    }
+
+    if (urgent) {
+        // Translators: %s is the name of an app requesting attention.
+        accessibleName = __('%s, needs attention').format(accessibleName);
+    }
+
+    if (indicatorCount > 0) {
+        // Translators: This is the accessible name for an app icon with unread
+        // notifications; %s is the app name and %d is the unread count.
+        accessibleName = ngettext('%s, %d unread notification',
+            '%s, %d unread notifications', indicatorCount)
+            .format(accessibleName, indicatorCount);
+    }
+
+    if (progress >= 0) {
+        // Translators: %s is the app name and %d is its progress percentage.
+        accessibleName = __('%s, %d%% complete')
+            .format(accessibleName, Math.round(progress * 100));
+    }
+
+    icon.set({accessibleName});
+    icon.labelActor?.set({accessibleName});
 }

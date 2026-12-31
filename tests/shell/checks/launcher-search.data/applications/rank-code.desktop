@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Code
+GenericName=Source Editor
+Keywords=development;programming;
+Comment=Edit source files
+Exec=/usr/bin/true code
+Icon=applications-utilities-symbolic

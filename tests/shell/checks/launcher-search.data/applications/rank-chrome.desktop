@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Chrome
+GenericName=Web Browser
+Keywords=internet;www;
+Comment=Access websites
+Exec=/usr/bin/true chrome
+Icon=applications-utilities-symbolic

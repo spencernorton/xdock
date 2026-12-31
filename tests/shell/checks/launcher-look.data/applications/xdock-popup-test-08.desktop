@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+Icon=x-office-calendar
+Exec=/usr/bin/true

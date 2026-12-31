@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Disks
+GenericName=Disk Utility
+Keywords=storage;partition;
+Comment=Manage drives
+Exec=/usr/bin/true disks
+Icon=applications-utilities-symbolic

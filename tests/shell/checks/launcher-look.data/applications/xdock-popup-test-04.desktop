@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Mail
+Icon=internet-mail
+Exec=/usr/bin/true

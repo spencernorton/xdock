@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+Icon=web-browser
+Exec=/usr/bin/true

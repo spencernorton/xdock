@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Maps
+GenericName=Map Viewer
+Keywords=directions;travel;
+Comment=Find places
+Exec=/usr/bin/true maps
+Icon=applications-utilities-symbolic

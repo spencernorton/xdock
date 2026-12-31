@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Archive Manager
+GenericName=Archive Utility
+Keywords=zip;compress;
+Comment=Create archives
+Exec=/usr/bin/true archive-manager
+Icon=applications-utilities-symbolic

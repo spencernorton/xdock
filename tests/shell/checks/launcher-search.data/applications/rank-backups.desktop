@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Backups
+GenericName=Backup Tool
+Keywords=restore;copy;
+Comment=Save files on disk
+Exec=/usr/bin/true backups
+Icon=applications-utilities-symbolic

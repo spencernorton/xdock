@@ -2,6 +2,7 @@
 
 import {
     Clutter,
+    Gio,
     GLib,
     Meta,
     Shell,
@@ -16,6 +17,13 @@ import {Docking, Utils} from './imports.js';
 import {LifecycleState, runCleanupTasks} from './lifecycle.js';
 
 const NUM_HOTKEYS = 10;
+
+// Shell starts pinned apps with the same keys as XDock. Of two equal shortcuts
+// Mutter takes any one, so Shell's step aside while XDock's are on.
+const SHELL_HOT_KEYS = Object.freeze({
+    'switch-to-application-': '_switchToApplication',
+    'open-new-window-application-': '_openNewApplicationWindow',
+});
 
 const ScrollAction = Object.freeze({
     DO_NOTHING: 0,
@@ -151,6 +159,10 @@ export class WorkspaceScrollController {
     }
 }
 
+const comparableShortcut = shortcut => shortcut.toLowerCase()
+    .replace(/<(control|primary)>/, '<ctrl>')
+    .match(/<[^>]+>|[^<>]+/g)?.sort().join('') ?? '';
+
 /**
  * Global dock keyboard hotkeys and number overlay timeouts.
  */
@@ -158,6 +170,7 @@ export class KeyboardShortcuts {
     constructor() {
         this._signalsHandler = null;
         this._registeredKeybindings = new Set();
+        this._shellHotKeys = new Map();
         this._overlayTimeouts = new Map();
         this._hotKeysEnabled = false;
         this._shortcutIsSet = false;
@@ -203,6 +216,7 @@ export class KeyboardShortcuts {
                 this._overlayTimeouts.clear();
             }],
             ['keybindings', () => this._removeRegisteredKeybindings()],
+            ['Shell keybindings', () => this._returnShellHotKeys()],
             ['shortcut signals', () => this._signalsHandler?.destroy()],
         ], (error, operation) =>
             logError(error, `Destroying keyboard shortcuts ${operation}`));
@@ -232,13 +246,17 @@ export class KeyboardShortcuts {
             return;
 
         const keys = ['app-hotkey-', 'app-shift-hotkey-', 'app-ctrl-hotkey-'];
-        const {mainDock} = Docking.DockManager.getDefault();
+        this._takeShellHotKeys(keys);
         keys.forEach(key => {
             for (let i = 0; i < NUM_HOTKEYS; i++) {
                 const appNum = i;
                 this._addKeybinding(key + (i + 1), () => {
-                    mainDock._activateApp(appNum);
-                    this._showOverlay();
+                    // The dock the user looks at, where the pointer is.
+                    const manager = Docking.DockManager.getDefault();
+                    const monitor = Main.layoutManager.findMonitorForPoint(...global.get_pointer());
+                    const dock = manager.getDockByMonitor(monitor?.index) ?? manager.mainDock;
+                    dock._activateApp(appNum);
+                    this._showOverlay([dock]);
                 });
             }
         });
@@ -246,8 +264,39 @@ export class KeyboardShortcuts {
         this._hotKeysEnabled = true;
     }
 
+    _takeShellHotKeys(keys) {
+        const {settings} = Docking.DockManager;
+        const own = new Set(keys.flatMap(key => Array.from({length: NUM_HOTKEYS},
+            (_, i) => settings.get_strv(key + (i + 1)))).flat().map(comparableShortcut));
+        const shellSettings = new Gio.Settings({schema_id: 'org.gnome.shell.keybindings'});
+        for (const [prefix, method] of Object.entries(SHELL_HOT_KEYS)) {
+            if (typeof Main.wm[method] !== 'function')
+                continue;
+
+            for (let i = 1; i < NUM_HOTKEYS; i++) {
+                const name = prefix + i;
+                if (!shellSettings.settings_schema.has_key(name) ||
+                    !shellSettings.get_strv(name).some(key => own.has(comparableShortcut(key))))
+                    continue;
+
+                Main.wm.removeKeybinding(name);
+                this._shellHotKeys.set(name, () => Main.wm.addKeybinding(name, shellSettings,
+                    Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+                    Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+                    Main.wm[method].bind(Main.wm)));
+            }
+        }
+    }
+
+    _returnShellHotKeys() {
+        for (const giveBack of this._shellHotKeys.values())
+            giveBack();
+        this._shellHotKeys.clear();
+    }
+
     _disableHotKeys() {
         const errors = this._removeRegisteredKeybindings(name => name !== 'shortcut');
+        this._returnShellHotKeys();
         if (!this._hotKeysEnabled && errors.length === 0)
             return;
 
@@ -289,7 +338,7 @@ export class KeyboardShortcuts {
 
     _enableExtraShortcut() {
         if (!this._shortcutIsSet) {
-            this._addKeybinding('shortcut', this._showOverlay.bind(this));
+            this._addKeybinding('shortcut', () => this._showOverlay());
             this._shortcutIsSet = true;
         }
     }
@@ -304,9 +353,9 @@ export class KeyboardShortcuts {
         this._shortcutIsSet = false;
     }
 
-    _showOverlay() {
+    _showOverlay(docks = Docking.DockManager.allDocks) {
         const {settings} = Docking.DockManager;
-        for (const dock of Docking.DockManager.allDocks) {
+        for (const dock of docks) {
             if (settings.hotkeysOverlay)
                 dock.dash.toggleNumberOverlay(true);
 

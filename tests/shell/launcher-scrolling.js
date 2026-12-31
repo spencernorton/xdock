@@ -72,7 +72,7 @@ export async function run() {
         const scrollbar = view.get_children()
             .find(actor => actor instanceof St.ScrollBar && actor.height > actor.width);
         check(scrollbar && view.vscrollbar_visible, 'vertical scrollbar is present');
-        const edgeTile = launcher._visibleButtons[launcher._columns - 1];
+        const edgeTile = launcher._visibleButtons[launcher._results.columns - 1];
         const [tileX, tileY] = edgeTile.get_transformed_position();
         const [tileWidth, tileHeight] = edgeTile.get_transformed_size();
         move(tileX + tileWidth / 2, tileY + tileHeight / 2);

@@ -1,6 +1,6 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
-import {Gio} from './dependencies/gi.js';
+import {Gio, GLib} from './dependencies/gi.js';
 import {DBusMenuUtils} from './imports.js';
 
 const DBusMenu = await DBusMenuUtils.haveDBusMenu();
@@ -36,7 +36,25 @@ export class LauncherEntryRemoteModel {
                 null,                    // arg0
                 Gio.DBusSignalFlags.NONE,
                 (_connection, _senderName, _objectPath, _interfaceName, _signalName, parameters) =>
-                    this._onDBusNameChange(...parameters.deep_unpack().slice(1)));
+                    this._onDBusNameChange(...parameters.deep_unpack()));
+    }
+
+    // A sender can have left the bus before the watch for that began. The bus
+    // answers in order, so from this question on the watch misses nothing.
+    _checkNameOwner(name) {
+        Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
+            'org.freedesktop.DBus', 'NameHasOwner', new GLib.Variant('(s)', [name]),
+            new GLib.VariantType('(b)'), Gio.DBusCallFlags.NONE, -1, null,
+            (connection, result) => {
+                try {
+                    const [hasOwner] = connection.call_finish(result).deepUnpack();
+                    if (!hasOwner)
+                        this._onDBusNameChange(name, name, '');
+                } catch (error) {
+                    if (!error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CLOSED))
+                        logError(error, 'Asking for the sender of a launcher entry');
+                }
+            });
     }
 
     _clearNameOwnerWatch() {
@@ -93,9 +111,17 @@ export class LauncherEntryRemoteModel {
 
     _acquireUnityDBus() {
         if (!this._unity_bus_id) {
-            this._unity_bus_id = Gio.DBus.session.own_name('com.canonical.Unity',
+            let lost = false;
+            const id = Gio.DBus.session.own_name('com.canonical.Unity',
                 Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT | Gio.BusNameOwnerFlags.REPLACE,
-                null, () => (this._unity_bus_id = 0));
+                null, () => {
+                    lost = true;
+                    this._releaseUnityDBus();
+                });
+            if (lost)
+                Gio.DBus.session.unown_name(id);
+            else
+                this._unity_bus_id = id;
         }
     }
 
@@ -106,8 +132,11 @@ export class LauncherEntryRemoteModel {
         }
     }
 
-    _onDBusNameChange(before, after) {
-        if (!before || !this._remoteMaps.size)
+    _onDBusNameChange(name, before, after) {
+        // Senders are keyed by unique bus name (:1.x). Well-known name
+        // releases carry the client's unique name in `before` with a different
+        // `name`; remove entries only when the unique name itself vanishes.
+        if (!name || !name.startsWith(':') || name !== before || after || !this._remoteMaps.size)
             return;
 
         const remoteMap = this._remoteMaps.get(before);
@@ -115,32 +144,14 @@ export class LauncherEntryRemoteModel {
             return;
 
         this._remoteMaps.delete(before);
-        if (after && !this._remoteMaps.has(after)) {
-            this._remoteMaps.set(after, remoteMap);
-            // D-Bus client endpoints are construct-only. A replacement owner
-            // must advertise a fresh quicklist before it can become visible.
-            for (const [appId, remote] of remoteMap) {
-                this._disposeQuicklistClient(remote);
-                if (remote.quicklist === null)
-                    continue;
-
-                remote.quicklist = null;
-                const sourceStack = this._entrySourceStacks.get(appId);
-                if (sourceStack?.isTop(remote)) {
-                    sourceStack.target.quicklist = null;
-                    sourceStack.target._emitChangedEvents(['quicklist']);
-                }
-            }
-        } else {
-            for (const [appId, remote] of remoteMap) {
-                const sourceStack = this._entrySourceStacks.get(appId);
-                const changed = sourceStack.remove(remote);
-                if (changed)
-                    sourceStack.target._emitChangedEvents(changed);
-                this._disposeQuicklistClient(remote);
-                if (sourceStack.isEmpty && !sourceStack.target.hasListeners)
-                    this._entrySourceStacks.delete(appId);
-            }
+        for (const [appId, remote] of remoteMap) {
+            const sourceStack = this._entrySourceStacks.get(appId);
+            const changed = sourceStack.remove(remote);
+            if (changed)
+                sourceStack.target._emitChangedEvents(changed);
+            this._disposeQuicklistClient(remote);
+            if (sourceStack.isEmpty && !sourceStack.target.hasListeners)
+                this._entrySourceStacks.delete(appId);
         }
         if (!this._remoteMaps.size)
             this._clearNameOwnerWatch();
@@ -160,6 +171,7 @@ export class LauncherEntryRemoteModel {
         if (!remoteMap) {
             this._remoteMaps.set(senderName, remoteMap = new Map());
             this._ensureNameOwnerWatch();
+            this._checkNameOwner(senderName);
         }
 
         let remote = remoteMap.get(appId);

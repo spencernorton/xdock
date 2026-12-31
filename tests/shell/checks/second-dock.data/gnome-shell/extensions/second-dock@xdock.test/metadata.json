@@ -1,0 +1,6 @@
+{
+  "uuid": "second-dock@xdock.test",
+  "name": "Second Dock Fixture",
+  "description": "Stand-in dock extension for coexistence checks.",
+  "shell-version": ["50", "51"]
+}

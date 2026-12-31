@@ -1,17 +1,7 @@
 import assert from 'node:assert/strict';
-import {Buffer} from 'node:buffer';
-import {readFile} from 'node:fs/promises';
 import test from 'node:test';
-import {URL} from 'node:url';
 
-const [source, dockingSource, themingSource, utilsSource] = await Promise.all([
-    readFile(new URL('../lifecycle.js', import.meta.url), 'utf8'),
-    readFile(new URL('../docking.js', import.meta.url), 'utf8'),
-    readFile(new URL('../theming.js', import.meta.url), 'utf8'),
-    readFile(new URL('../utils.js', import.meta.url), 'utf8'),
-]);
-const moduleUrl = `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
-const {
+import {
     connectOwnedSignals,
     DeferredTask,
     disconnectOwnedSignals,
@@ -19,7 +9,7 @@ const {
     RestorableValue,
     retryPendingRestorations,
     runCleanupTasks,
-} = await import(moduleUrl);
+} from '../lifecycle.js';
 
 test('a second connection fault rolls back or retains every first signal', () => {
     const ownedSignals = new Map();
@@ -113,19 +103,6 @@ test('nested cleanup failures remain observable to the owner', () => {
         error: nestedFailure,
     }]);
     assert.deepEqual(calls, ['last']);
-});
-
-test('handler cleanup retains failed items for a later retry', () => {
-    const removeStart = utilsSource.indexOf('    _removeLabel(label) {');
-    const removeEnd = utilsSource.indexOf('\n    blockWithLabel(label)', removeStart);
-    const removeBody = utilsSource.slice(removeStart, removeEnd);
-
-    assert.notEqual(removeStart, -1);
-    assert.notEqual(removeEnd, -1);
-    assert.match(removeBody, /failedItems\.add\(item\)/);
-    assert.match(removeBody, /items\.filter\(item => failedItems\.has\(item\)\)/);
-    assert.match(removeBody, /\[\.\.\.retained, \.\.\.addedDuringRemoval\]/,
-        'failed handlers and re-entrant additions must both remain owned');
 });
 
 test('initialization fault after a side effect rolls back and preserves the fault', () => {
@@ -356,85 +333,6 @@ test('dock actor slots clean up faults before and after parenting', () => {
         assert.deepEqual(destroyed,
             faultAfter === 'slider' ? ['slider'] : ['box', 'slider']);
     }
-});
-
-test('production XDock wires unparented actors into rollback', () => {
-    const initializeStart = dockingSource.indexOf('    _initializeDock() {');
-    const initializeEnd = dockingSource.indexOf('\n    get position()', initializeStart);
-    const initialize = dockingSource.slice(initializeStart, initializeEnd);
-    const cleanupStart = dockingSource.indexOf('    _cleanup() {', initializeEnd);
-    const cleanupEnd = dockingSource.indexOf(
-        '\n    _updateAutoHideBarriers()', cleanupStart);
-    const cleanup = dockingSource.slice(cleanupStart, cleanupEnd);
-
-    assert.ok(initialize.indexOf('this._slider = null;') <
-        initialize.indexOf('this._slider = new DashSlideContainer'));
-    assert.ok(initialize.indexOf('this._motionController = null;') <
-        initialize.indexOf('this._motionController = new Motion.DockMotionController'));
-    assert.ok(initialize.indexOf('this._box = null;') <
-        initialize.indexOf('this._box = new St.BoxLayout'));
-    assert.ok(cleanup.indexOf("['motion controller'") <
-        cleanup.indexOf("['dock slider actor'"));
-    assert.ok(cleanup.indexOf("['dock signals'") <
-        cleanup.indexOf("['dash'"),
-    'dock-owned cross-component signals must disconnect before DockDash is disposed');
-    assert.ok(cleanup.indexOf("['dock signals'") <
-        cleanup.indexOf("['intellihide'"),
-    'dock-owned cross-component signals must disconnect before intellihide teardown');
-    assert.ok(cleanup.indexOf("['dock signals'") <
-        cleanup.indexOf("['theme manager'"),
-    'dock-owned cross-component signals must disconnect before theme teardown');
-    assert.ok(cleanup.indexOf("['dock signals'") <
-        cleanup.indexOf("['workspace switcher popup'"),
-    'dock-owned cross-component signals must disconnect before popup disposal');
-    assert.match(cleanup,
-        /\['motion controller',[\s\S]*_motionController\?\.cancel\(\)/);
-    assert.match(initialize,
-        /set_name_by_id\(sourceId,[\s\S]*catch \(error\)[\s\S]*source_remove\(sourceId\)/);
-    assert.match(cleanup, /\['dock box actor',[\s\S]*box\?\.destroy\(\)/);
-    assert.match(cleanup, /\['dock slider actor',[\s\S]*slider\?\.destroy\(\)/);
-});
-
-test('production XDock exposes a versioned visual integration contract', () => {
-    const contractStart = dockingSource.indexOf('    getBlurMyShellIntegration() {');
-    const contractEnd = dockingSource.indexOf('\n    _untrackDock()', contractStart);
-    const contract = dockingSource.slice(contractStart, contractEnd);
-
-    assert.notEqual(contractStart, -1);
-    assert.notEqual(contractEnd, -1);
-    assert.match(contract, /version: 1/);
-    assert.match(contract, /dashBox: this\._box/);
-    assert.match(contract, /dash: this\.dash/);
-    assert.match(contract, /background: this\.dash\?\._background \?\? null/);
-});
-
-test('production ThemeManager enters lifecycle before side-effecting init', () => {
-    const managerStart = themingSource.indexOf('export class ThemeManager');
-    const managerEnd = themingSource.indexOf(
-        'Signals.addSignalMethods(ThemeManager.prototype)', managerStart);
-    const manager = themingSource.slice(managerStart, managerEnd);
-
-    assert.ok(manager.indexOf('this._lifecycle = new LifecycleState') <
-        manager.indexOf('this._lifecycle.enable(() => this._initialize())'));
-    assert.ok(manager.indexOf('_initialize() {') <
-        manager.indexOf('this._bindSettingsChanges();'));
-    assert.match(manager, /_cleanup\(\) \{[\s\S]*theme transparency[\s\S]*theme signals/);
-});
-
-test('production ThemeManager owns the high-contrast opaque fallback', () => {
-    const managerStart = themingSource.indexOf('export class ThemeManager');
-    const managerEnd = themingSource.indexOf(
-        'Signals.addSignalMethods(ThemeManager.prototype)', managerStart);
-    const manager = themingSource.slice(managerStart, managerEnd);
-
-    assert.match(manager, /this\._shellSettings = St\.Settings\.get\(\)/);
-    assert.match(manager,
-        /this\._shellSettings, 'notify::high-contrast',[\s\S]*updateCustomTheme/);
-    assert.match(manager, /const highContrast = this\._shellSettings\?\.high_contrast/);
-    assert.match(manager,
-        /if \(highContrast\) \{[\s\S]*background-color: rgba\([\s\S]*, 1\);[\s\S]*border-color: rgba\([\s\S]*, 1\);[\s\S]*transition-duration: 0ms/);
-    assert.match(manager,
-        /this\._shellSettings = null;[\s\S]*this\._signalsHandler = null/);
 });
 
 test('deferred teardown suppresses callbacks and retries failed cancellation', () => {

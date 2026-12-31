@@ -4,6 +4,20 @@ All notable changes to XDock are documented here.
 
 ## Unreleased
 
+- The launcher opens on Home, with your pinned and your recent apps, and shows the name under every icon.
+- Search finds the app you mean first. It uses GNOME's own search, then puts names before keywords, and forgives typing mistakes. It also finds actions such as Lock Screen, pages of Settings, and the answer to a sum. Apps never wait for those, and a late answer never changes what Enter opens.
+- Typing always reaches the search field, New Window closes the launcher, and an app that cannot open a second window no longer offers it.
+- Super and a number starts the app you see at that place, on the dock under the pointer. GNOME Shell has shortcuts with the same keys, and until now either one could answer.
+- A dock that cannot be built is tried again a second later instead of staying away until something else changes. That also covers a fault late in its start, and an old dock that cannot be taken down no longer stays on the screen beside the new one.
+- One setting decides how the dock hides. Two switches that were both off used to hide it for good.
+- XDock switches Ubuntu's own dock off, once, when it first starts beside it, and on again when you switch XDock off. If both run because you want them to, neither squeezes the other.
+- "Isolate workspaces" works.
+- A dock that never hides comes back whole when it was stopped halfway, and full-screen windows go straight to the screen again as soon as one covers it.
+- Escape in the launcher ends the innermost thing first: a menu, a drawer that is being named, then the launcher itself.
+- Counters, progress bars and quick actions stay when an app closes one of its connections. A counter goes when its app has gone. Do Not Disturb hides counters, holds requests for attention back until it ends, and keeps progress and quick actions.
+- Screen readers hear the unread count, the progress and the number key of an app.
+- The hidden close button of a window preview no longer reacts to a click.
+- Other extensions can ask where the docks are and show one, see `docs/interface.md`.
 - Turning the dock off no longer undoes a change that another extension made to the same GNOME Shell function while the dock was on.
 - Keep the Apps launcher smooth while resizing: coalesce pointer motion to one layout pass per frame, size the results container without re-cascading styles across app tiles, and reflow grid columns in place without detaching buttons.
 - The package recommends `norvi-archive-keyring`, names NorviTech as its maintainer and links the repository under its current address.

@@ -262,6 +262,12 @@ class WindowPreviewList extends PopupMenu.PopupMenuSection {
                 addedItems[i].pos);
         }
 
+        if (newWin.length < 1) {
+            const topMenu = this._getTopMenu();
+            if (topMenu?.isOpen)
+                PopupMenuUtils.close(topMenu);
+        }
+
         for (let i = 0; i < removedActors.length; i++) {
             const item = removedActors[i];
             if (this._shownInitially)
@@ -279,9 +285,6 @@ class WindowPreviewList extends PopupMenu.PopupMenuSection {
 
         for (let i = 0; i < addedItems.length; i++)
             addedItems[i].item.show(animate);
-
-        if (newWin.length < 1)
-            PopupMenuUtils.close(this._getTopMenu());
 
         // As for upstream:
         // St.ScrollView always requests space horizontally for a possible vertical
@@ -351,12 +354,16 @@ class WindowPreviewMenuItem extends PopupMenu.PopupBaseMenuItem {
         this.closeButton = new St.Button({
             style_class: 'window-close',
             opacity: 0,
+            visible: false,
+            reactive: false,
             x_expand: true,
             y_expand: true,
             x_align: buttonLayout.left_buttons.includes(Meta.ButtonFunction.CLOSE)
                 ? Clutter.ActorAlign.START : Clutter.ActorAlign.END,
             y_align: Clutter.ActorAlign.START,
         });
+        this.closeButton.bind_property('visible', this.closeButton, 'reactive',
+            GObject.BindingFlags.SYNC_CREATE);
         this.closeButton.set_child(new St.Icon({icon_name: 'window-close-symbolic'}));
         this.closeButton.connect('clicked', () => this._closeWindow());
 
@@ -584,10 +591,17 @@ class WindowPreviewMenuItem extends PopupMenu.PopupBaseMenuItem {
             return;
 
         this.closeButton.remove_all_transitions();
+        if (!this.closeButton.visible)
+            return;
+        if (this.closeButton.opacity === 0) {
+            this.closeButton.hide();
+            return;
+        }
         this.closeButton.ease({
             opacity: 0,
             duration: WINDOW_OVERLAY_FADE_TIME,
             mode: Clutter.AnimationMode.EASE_IN_CUBIC,
+            onComplete: () => this.closeButton.hide(),
         });
     }
 

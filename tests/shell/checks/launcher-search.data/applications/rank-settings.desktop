@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+GenericName=Control Center
+Keywords=display;network;
+Comment=Configure the system
+Exec=/usr/bin/true settings
+Icon=applications-utilities-symbolic

@@ -18,6 +18,7 @@ personal address private. Public history is public data.
 make verify REQUIRE_GJS=1           # what CI runs: ESLint, Node and GJS tests, schemas, translations
 make _build && tests/shell/idle-frames.sh _build
                                     # also in CI: native interaction and still-screen checks on GNOME Shell 50 and 51
+tests/shell/checks.sh _build [name]  # behaviour checks, one private Shell for each file in tests/shell/checks
 make install                        # install the checkout into your own extensions directory
 scripts/build.sh                    # build the release zip and .deb
 ```

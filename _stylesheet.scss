@@ -536,18 +536,34 @@ $dock_style_modes: null, shrink, extended, extended-shrink;
     }
 }
 
-// App-grid launcher popup (appLauncher.js), opened from the Show
-// Applications button when show-apps-action is set to 'launcher'. Left
-// mostly unstyled beyond spacing/hover so it inherits the user's shell theme.
-.xdock-app-grid-launcher-box {
-    spacing: $base_padding;
-    padding: $base_padding;
-}
-
-// Canonical Norvi menu geometry. This class is on the BoxPointer actor, whose
-// popup-menu-content child owns the visible surface.
+// Let the theme supply the surface and full-strength foreground. The
+// non-interactive PopupBaseMenuItem otherwise dims its entire subtree.
 .xdock-app-grid-launcher .popup-menu-content {
     border-radius: $norvi_menu_radius;
+}
+
+// Both classes of that item, to stand above add-ons that restyle all menus.
+.xdock-app-grid-launcher .popup-menu-item.popup-inactive-menu-item:insensitive {
+    color: inherit;
+}
+
+.xdock-app-grid-launcher-box {
+    spacing: 14px;
+    padding: 0 0 0 14px;
+
+    &:rtl {
+        padding: 0 14px 0 0;
+    }
+}
+
+.xdock-app-grid-launcher-entry.search-entry {
+    border-radius: 12px;
+    margin: 0;
+    padding: 9px 12px;
+
+    StIcon {
+        icon-size: 14px;
+    }
 }
 
 .xdock-app-grid-launcher-scroll {
@@ -565,31 +581,73 @@ $dock_style_modes: null, shrink, extended, extended-shrink;
     }
 }
 
-.xdock-app-grid-launcher-grid {
-    spacing: $base_padding;
-}
+.xdock-app-grid-launcher-item,
+.xdock-app-grid-launcher-result {
+    border-radius: 11px;
 
-// Results are Shell AppIcons, so padding, radius, hover and focus all come
-// from the theme's .overview-tile. Only the launcher's own keyboard-selection
-// state needs styling here.
-.xdock-app-grid-launcher-item {
-    &.selected {
-        background-color: -st-accent-color;
-        color: -st-accent-fg-color;
+    &:hover {
+        background-color: $remark_color;
     }
 
     &:focus {
-        border-radius: $norvi_compact_radius;
         box-shadow: inset 0 0 0 $norvi_focus_ring_width -st-accent-color;
+    }
+
+    .overview-icon {
+        padding: 0;
     }
 }
 
-// Names are shown on hover instead of as a caption under every icon, where the
-// grid's column width ellipsised them past the point of being readable. Reuses
-// the dock's own .dash-label look so the two tooltips match.
+.xdock-app-grid-launcher-item {
+    padding: 4px 2px;
+    font-size: 0.86em;
+    text-align: center;
+
+    StBoxLayout {
+        spacing: 4px;
+    }
+}
+
+.xdock-app-grid-launcher-result {
+    padding: 11px 12px;
+    margin-bottom: 6px;
+
+    StBoxLayout {
+        spacing: 12px;
+
+        StBoxLayout {
+            spacing: 0;
+        }
+    }
+
+    .xdock-launcher-provider-icon {
+        min-width: 34px;
+        min-height: 34px;
+        border-radius: 10px;
+    }
+
+    &.selected {
+        background-color: -st-accent-color;
+        color: -st-accent-fg-color;
+
+        .xdock-launcher-provider-icon {
+            background-color: rgba(255, 255, 255, 0.14);
+        }
+    }
+}
+
+.xdock-launcher-kind,
+.xdock-launcher-enter {
+    font-size: 0.8em;
+}
+
+.xdock-launcher-heading {
+    font-size: 0.85em;
+    font-weight: 500;
+    padding: 3px;
+}
+
 .xdock-app-grid-launcher-hover-label {
-    // .dash-label carries the background, radius and padding; only the
-    // launcher's own width limit is needed on top of it.
     max-width: 320px;
 }
 
@@ -597,35 +655,23 @@ $dock_style_modes: null, shrink, extended, extended-shrink;
     spacing: $base_padding;
 }
 
-// Header bar: who is logged in. Height comes from JS (HEADER_HEIGHT in
-// appLauncherModel.js) because the same number is spent from the popup's height
-// budget before anything is allocated. Only padding and the rule belong here.
 .xdock-app-grid-launcher-header {
-    padding: 0 $base_padding;
-    border-bottom: 1px solid $remark_color;
-
-    // .user-widget supplies the avatar and the name layout; it is Shell's own
-    // widget, so it already matches the system's user chrome.
     .user-widget {
-        spacing: $base_padding;
+        spacing: 12px;
     }
 
-    // Shell only sizes .user-widget-label under .login-dialog/.unlock-dialog,
-    // so outside those the name inherits the popup's body size and reads like
-    // just another drawer row. Same treatment the horizontal login-dialog
-    // widget gets, which is the closest system precedent for this header.
-    // Fits: computeHeaderHeight() is avatar + 16px, ~80px at a 64px avatar.
+    .user-icon {
+        icon-size: 48px;
+    }
+
     .user-widget-label {
         font-weight: 700;
-        font-size: 1.364em;
+        font-size: 1.18em;
     }
 }
 
-// Footer bar: system actions, bottom left. Height is FOOTER_HEIGHT in
-// appLauncherModel.js, spent from the popup's height budget there.
 .xdock-app-grid-launcher-footer {
-    padding: 0 $base_padding;
-    spacing: shrink_light($base_padding);
+    spacing: 8px;
     border-top: 1px solid $remark_color;
 }
 
@@ -648,13 +694,17 @@ $dock_style_modes: null, shrink, extended, extended-shrink;
 // allocated. Only spacing belongs here.
 .xdock-app-grid-launcher-sidebar,
 .xdock-app-grid-launcher-drawer-list {
-    spacing: shrink_light($base_padding);
+    spacing: 0;
 }
 
 .xdock-app-grid-launcher-drawer {
-    padding: $base_padding shrink_light($base_padding * 2);
+    padding: 8px 12px;
     border-radius: $base_border_radius;
     text-align: left;
+
+    &:rtl {
+        text-align: right;
+    }
 
     &:hover {
         background-color: $remark_color;
@@ -666,9 +716,7 @@ $dock_style_modes: null, shrink, extended, extended-shrink;
     }
 
     &.selected {
-        background-color: -st-accent-color;
-        color: -st-accent-fg-color;
-        font-weight: bold;
+        background-color: rgba(128, 128, 128, 0.24);
     }
 
     // The proxy that follows the cursor while a drawer is being reordered.

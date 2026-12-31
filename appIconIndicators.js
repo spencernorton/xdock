@@ -22,6 +22,7 @@ import {
 import {NotificationBadge} from './notificationBadge.js';
 
 import {
+    AppIcons,
     Docking,
     Motion,
     Utils,
@@ -611,12 +612,15 @@ export class AppIconIndicator {
         else
             ({runningIndicatorStyle} = settings);
 
+        this._source = source;
+        this._unityIndicator = null;
         if (source.app?.isTrash) {
             if (settings.showIconsEmblems)
                 this._indicators.push(new TrashBadgeIndicator(source));
         } else if (settings.showIconsEmblems &&
-            !Docking.DockManager.getDefault().notificationsMonitor.dndMode) {
-            this._indicators.push(new UnityIndicator(source));
+            Docking.DockManager.getDefault().remoteModel) {
+            this._unityIndicator = new UnityIndicator(source);
+            this._indicators.push(this._unityIndicator);
         }
 
         let runningIndicator;
@@ -631,14 +635,41 @@ export class AppIconIndicator {
         this._indicators.push(runningIndicator);
     }
 
+    get notificationsCount() {
+        return this._indicators.reduce((count, indicator) =>
+            count + (indicator.notificationsCount ?? 0), 0);
+    }
+
+    get progress() {
+        return this._indicators.reduce((progress, indicator) =>
+            Math.max(progress, indicator.progress ?? -1), -1);
+    }
+
+    syncNotificationsState() {
+        if (!this._source || this._source.app?.isTrash)
+            return;
+
+        if (!this._unityIndicator && Docking.DockManager.settings.showIconsEmblems &&
+            Docking.DockManager.getDefault().remoteModel) {
+            this._unityIndicator = new UnityIndicator(this._source);
+            this._indicators.push(this._unityIndicator);
+            return;
+        }
+
+        this._unityIndicator?.syncNotificationsState();
+    }
+
     update() {
         for (let i = 0; i < this._indicators.length; i++)
             this._indicators[i].update();
     }
 
     destroy() {
-        for (let i = 0; i < this._indicators.length; i++)
-            this._indicators[i].destroy();
+        const indicators = this._indicators;
+        this._indicators = [];
+        this._unityIndicator = null;
+        this._source = null;
+        indicators.forEach(indicator => indicator.destroy());
     }
 }
 
@@ -1073,12 +1104,18 @@ export class UnityIndicator extends IndicatorBase {
     constructor(source) {
         super(source);
 
-        const {remoteModel, badgeCounts} = Docking.DockManager.getDefault();
+        const {remoteModel, badgeCounts, notificationsMonitor} = Docking.DockManager.getDefault();
         const remoteEntry = remoteModel.lookupById(this._source.app.id);
         this._remoteEntry = remoteEntry;
-        this._badge = new NotificationBadge(source, badgeCounts);
+        this._badgeCounts = badgeCounts;
+        this._badge = null;
         this._progressOverlayArea = null;
         this._progress = 0;
+        this._notificationsCount = 0;
+        this._unsubscribeCount = badgeCounts.subscribe(this._source.app.id, count => {
+            this._notificationsCount = count;
+            this._updateAccessibleName();
+        });
 
         this._signalsHandler.add([
             remoteEntry,
@@ -1094,22 +1131,76 @@ export class UnityIndicator extends IndicatorBase {
             'updating-changed',
             (_sender, {updating}) => this.setUpdating(updating),
         ], [
+            notificationsMonitor,
+            'state-changed',
+            () => this.syncNotificationsState(),
+        ], [
             this._source,
             'style-changed',
             () => this._updateIconStyle(),
+        ], [
+            this._source,
+            'destroy',
+            () => this.destroy(),
         ]);
 
         this.setProgress(this._remoteEntry.progress_visible
             ? this._remoteEntry.progress : -1);
-        this.setUrgent(this._remoteEntry.urgent);
         this.setUpdating(this._remoteEntry.updating);
+        this.syncNotificationsState();
+    }
+
+    syncNotificationsState() {
+        if (!this._source || !this._remoteEntry)
+            return;
+
+        // Only the unread counter and urgency follow Do Not Disturb; progress
+        // bars and quicklists stay active.
+        const {dndMode} = Docking.DockManager.getDefault().notificationsMonitor;
+        if (dndMode) {
+            this._badge?.destroy();
+            this._badge = null;
+        } else if (!this._badge) {
+            this._badge = new NotificationBadge(this._source, this._badgeCounts);
+        }
+
+        this.setUrgent(this._remoteEntry.urgent);
+    }
+
+    get notificationsCount() {
+        if (Docking.DockManager.getDefault().notificationsMonitor.dndMode)
+            return 0;
+        return this._notificationsCount;
+    }
+
+    get progress() {
+        return this._progressOverlayArea ? this._progress : -1;
+    }
+
+    _updateAccessibleName() {
+        if (!this._source || this._source._floatGone)
+            return;
+        AppIcons.updateIconAccessibleName({
+            icon: this._source,
+            overlayNumber: this._source.overlayNumber ?? -1,
+            indicatorCount: this.notificationsCount,
+            progress: this.progress,
+            urgent: this._source.urgent,
+        });
     }
 
     destroy() {
-        this._badge.destroy();
+        if (!this._source)
+            return;
+        this._unsubscribeCount?.();
+        this._unsubscribeCount = null;
+        this._notificationsCount = 0;
+        this._badge?.destroy();
+        this._badge = null;
         this._hideProgressOverlay();
         this.setUrgent(false);
         this.setUpdating(false);
+        this._updateAccessibleName();
         this._remoteEntry = null;
 
         super.destroy();
@@ -1204,16 +1295,21 @@ export class UnityIndicator extends IndicatorBase {
             this._progress = Math.min(progress, 1.0);
             this._showProgressOverlay();
         }
+        this._updateAccessibleName();
     }
 
     setUrgent(urgent) {
-        if (urgent || this._isUrgent !== undefined)
-            this._source.urgent = urgent;
+        const effectiveUrgent = urgent &&
+            !Docking.DockManager.getDefault().notificationsMonitor.dndMode;
+        if (effectiveUrgent || this._isUrgent !== undefined)
+            this._source.urgent = effectiveUrgent;
 
-        if (urgent)
-            this._isUrgent = urgent;
+        if (effectiveUrgent)
+            this._isUrgent = effectiveUrgent;
         else
             delete this._isUrgent;
+
+        this._updateAccessibleName();
     }
 
     setUpdating(updating) {

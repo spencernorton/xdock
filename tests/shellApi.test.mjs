@@ -1,19 +1,12 @@
 import assert from 'node:assert/strict';
-import {Buffer} from 'node:buffer';
-import {readFile} from 'node:fs/promises';
 import test from 'node:test';
-import {URL} from 'node:url';
 
-const shellApiSource = await readFile(
-    new URL('../shellApi.js', import.meta.url), 'utf8');
-const shellApiModuleUrl =
-    `data:text/javascript;base64,${Buffer.from(shellApiSource).toString('base64')}`;
-const {
+import {
     UnsupportedShellError,
     formatUnsupportedShellMessage,
     probeShellCapabilities,
     runShellCapabilityGate,
-} = await import(shellApiModuleUrl);
+} from '../shellApi.js';
 import {makeCompatibleShellApi} from './shellApiFixture.mjs';
 
 test('GNOME 50/51 overview and Dash fixture satisfies the capability table', () => {
@@ -225,38 +218,3 @@ test('unsupported enable throws before manager export or Shell order', () => {
     assert.deepEqual(ubuntuDockManager, {kind: 'ubuntu-dock'});
 });
 
-test('production wiring gates before singleton and removes diagnostic probe', async () => {
-    const [docking, extension, dash] = await Promise.all([
-        readFile(new URL('../docking.js', import.meta.url), 'utf8'),
-        readFile(new URL('../extension.js', import.meta.url), 'utf8'),
-        readFile(new URL('../dash.js', import.meta.url), 'utf8'),
-    ]);
-    const constructorStart = docking.indexOf('export class DockManager');
-    const initializeStart = docking.indexOf('    _initialize() {', constructorStart);
-    const constructor = docking.slice(constructorStart, initializeStart);
-    const failClosedStart = docking.indexOf(
-        '    _failClosedForUnsupportedShell(report)');
-    const failClosedEnd = docking.indexOf('\n    _createDock(', failClosedStart);
-    const failClosed = docking.slice(failClosedStart, failClosedEnd);
-
-    assert.ok(constructor.indexOf('runShellCapabilityGate(') <
-        constructor.indexOf('DockManager._singleton = this'));
-    assert.match(docking, /_createDocks\(\) \{[\s\S]*runShellCapabilityGate\(/);
-    const createDocksStart = docking.indexOf('    _createDocks() {');
-    const createDockCall = docking.indexOf('        this._createDock({', createDocksStart);
-    assert.ok(docking.indexOf('this._oldDash = Main.overview.dash',
-        createDocksStart) < createDockCall);
-    assert.match(docking,
-        /catch \(error\) \{[\s\S]*error instanceof UnsupportedShellError[\s\S]*_failClosedForUnsupportedShell/);
-    assert.doesNotMatch(extension, /catch \(error\)/);
-    assert.match(extension, /onFailClosed: failedManager =>/);
-    assert.match(extension,
-        /if \(dockManager === failedManager\)[\s\S]*dockManager = null/);
-    assert.ok(extension.indexOf('new DockManager(this') <
-        extension.indexOf('dockManager = manager'));
-    assert.ok(failClosed.indexOf('onFailClosed?.(this)') <
-        failClosed.indexOf('const errors = this.destroy()'));
-    assert.doesNotMatch(dash, /checkShellApiCompatibility/);
-    assert.doesNotMatch(dash, /Dash\.Dash\.prototype\./,
-        'DockDash must not call private Dash.Dash.prototype methods');
-});

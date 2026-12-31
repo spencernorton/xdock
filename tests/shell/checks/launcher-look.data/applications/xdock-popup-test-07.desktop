@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Music
+Icon=audio-x-generic
+Exec=/usr/bin/true

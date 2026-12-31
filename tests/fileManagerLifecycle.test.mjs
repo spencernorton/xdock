@@ -56,7 +56,7 @@ function fixture() {
         logError: error => { throw error; },
     };
     const source = readFileSync(new URL('../fileManager1API.js', import.meta.url), 'utf8')
-        .replace(/^import .*;\n/gm, '').replace('export class FileManager1Client', 'class FileManager1Client');
+        .replace(/^import[\s\S]*?;\n/gm, '').replace('export class FileManager1Client', 'class FileManager1Client');
     vm.runInNewContext(`${source}\nglobalThis.Client = FileManager1Client;`, context);
     return {
         client: new context.Client(), ready, idles,

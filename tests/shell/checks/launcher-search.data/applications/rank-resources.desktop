@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Resources
+GenericName=System Monitor
+Keywords=memory;cpu;
+Comment=Monitor running processes
+Exec=/usr/bin/true resources
+Icon=applications-utilities-symbolic

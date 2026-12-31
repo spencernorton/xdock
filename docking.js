@@ -5,6 +5,7 @@ import {
     GLib,
     Gio,
     GObject,
+    Meta,
     Shell,
     St,
 } from './dependencies/gi.js';
@@ -24,6 +25,8 @@ import {
 import {
     AnimationUtils,
 } from './dependencies/shell/misc.js';
+
+import {Extension} from './dependencies/shell/extensions/extension.js';
 
 import {
     AppIconIndicators,
@@ -69,11 +72,20 @@ import {
 } from './shellApi.js';
 
 const {signals: Signals} = imports;
+const {gettext: __} = Extension;
 
 const STARTUP_RESTORATION_RETRY_INTERVAL = 50;
 const STARTUP_RESTORATION_RETRY_ATTEMPTS = 5;
+const DOCK_CREATION_RETRY_DELAY = 1000;
 
 export const State = Motion.DockMotionState;
+
+// The names are those of the public interface, see docs/interface.md.
+export const HideMode = Object.freeze({
+    NEVER: 'never',
+    OVERLAP: 'overlap',
+    ALWAYS: 'always',
+});
 
 const Labels = Object.freeze({
     INITIALIZE: Symbol('initialize'),
@@ -159,12 +171,10 @@ const XDock = GObject.registerClass({
         // Temporary ignore hover events linked to autohide for whatever reason
         this._ignoreHover = false;
         this._oldIgnoreHover = null;
+        this._menuOpened = false;
         // Linked to settings regardless of autohide/intellihide temporary disable.
         this._autohideIsEnabled = null;
         this._intellihideIsEnabled = null;
-
-        // Tracks whether _disableUnredirect() is active for intellihide restore.
-        this._unredirectDisabled = false;
 
         // Create intellihide object to monitor windows overlapping
         this._intellihide = new Intellihide.Intellihide(this.monitorIndex);
@@ -175,8 +185,10 @@ const XDock = GObject.registerClass({
         // Put dock on the required monitor
         this._monitor = Main.layoutManager.monitors[this.monitorIndex];
 
-        // Stores the dock's shown screen bounds for intellihide and edge leave checks.
+        // Stores the dock's shown screen bounds for intellihide, edge leave
+        // checks and the public interface.
         this._staticBox = new Clutter.ActorBox();
+        this.hasStaticBox = false;
         this._triggers = new DockRevealTriggers(this);
 
         // Create a new dash object
@@ -226,7 +238,10 @@ const XDock = GObject.registerClass({
                 return sourceId;
             },
             cancelDelay: sourceId => GLib.source_remove(sourceId),
-            onStateChanged: state => (this._dockState = state),
+            onStateChanged: state => {
+                this._dockState = state;
+                DockManager.getDefault()?.dockVisibilityChanged();
+            },
             onTransitionStart: plan => this._startDockTransition(plan),
             onTransitionComplete: plan => this._completeDockTransition(plan),
         });
@@ -248,6 +263,11 @@ const XDock = GObject.registerClass({
             global.display,
             'workareas-changed',
             this._resetPosition.bind(this),
+        ], [
+            // A dock below the panel moves with it.
+            Main.panel,
+            'notify::height',
+            this._updateStaticBox.bind(this),
         ], [
             global.display,
             'in-fullscreen-changed',
@@ -350,22 +370,35 @@ const XDock = GObject.registerClass({
             this._signalsHandler.addWithLabel(Labels.STARTUP_ANIMATION,
                 Main.layoutManager, 'startup-complete', () => {
                     this._signalsHandler.removeWithLabel(Labels.STARTUP_ANIMATION);
-                    this._trackDock();
-                    this._initialize();
+                    this._finishCreation(() => {
+                        this._trackDock();
+                        this._initialize();
+                    });
                 });
         } else {
-            this._trackDock();
             // Show the dock only once fully initialized. This workarounds a
             // resize glitch we are seeing if the dock is initialized without
             // an animation.
             // $SOMETHING seems to resize it, but it's yet unclear what it is.
             this.opacity = 0;
+            this._trackDock();
             this._signalsHandler.addWithLabel(Labels.INITIALIZE, global.stage,
                 'after-paint', () => {
                     this._signalsHandler.removeWithLabel(Labels.INITIALIZE);
-                    this._initialize();
-                    this.opacity = 255;
+                    this._finishCreation(() => {
+                        this._initialize();
+                        this.opacity = 255;
+                    });
                 });
+        }
+    }
+
+    _finishCreation(callback) {
+        try {
+            callback();
+        } catch (error) {
+            // This destroys the dock.
+            DockManager.getDefault().dockCreationFailed(error);
         }
     }
 
@@ -389,12 +422,45 @@ const XDock = GObject.registerClass({
         super.vfunc_allocate(box);
     }
 
+    get released() {
+        return this._lifecycle.destroyed;
+    }
+
     get position() {
         return this._position;
     }
 
     get isHorizontal() {
         return this._isHorizontal;
+    }
+
+    get staticBox() {
+        return this._staticBox;
+    }
+
+    // Monitors go before their docks do, and Mutter must not be asked about one
+    // that is gone.
+    get hasMonitor() {
+        return this.monitorIndex < global.display.get_n_monitors();
+    }
+
+    // The Shell hides a dock that never hides under a full-screen window.
+    get isShown() {
+        return this.visible &&
+            (this._dockState === State.SHOWN || this._dockState === State.SHOWING) &&
+            !this._triggers.leaving;
+    }
+
+    /**
+     * Bring in a hidden dock for somebody else. It leaves by its own rules.
+     *
+     * @returns {boolean} whether it was hidden
+     */
+    reveal() {
+        if (this.isShown)
+            return false;
+        this._triggers.reveal();
+        return true;
     }
 
     // Compatibility getters for edge-dwell Shell tests.
@@ -523,7 +589,6 @@ const XDock = GObject.registerClass({
                 this._triggers = null;
                 triggers?.destroy();
             }],
-            ['unredirect state', () => this._restoreUnredirect?.()],
         ], (error, operation) => logError(error, `Destroying dock ${operation}`));
 
         delete this._staticBox;
@@ -627,6 +692,7 @@ const XDock = GObject.registerClass({
                 // _trackDock() calls _resetPosition(), which updates visibility mode.
                 this._trackDock();
                 this._updateAutoHideBarriers();
+                this._updateStaticBox();
             },
         ], [
             settings,
@@ -702,18 +768,38 @@ const XDock = GObject.registerClass({
         ]);
     }
 
-    _disableUnredirect() {
-        if (!this._unredirectDisabled) {
-            global.compositor.disable_unredirect?.();
-            this._unredirectDisabled = true;
-        }
+    // A window that covers the whole monitor can go to the screen without being
+    // composited, and the dock over it would not be painted. Compositing is
+    // forced for the entire Shell, so it is only asked for in that case: any
+    // other visible dock would cost a game on another monitor its direct path.
+    get inhibitsUnredirection() {
+        return this.visible && this._dockState !== State.HIDDEN && this.hasMonitor &&
+            (this._monitor.inFullscreen || this._hasWindowCoveringMonitor());
     }
 
-    _restoreUnredirect() {
-        if (this._unredirectDisabled) {
-            global.compositor.enable_unredirect?.();
-            this._unredirectDisabled = false;
-        }
+    _hasWindowCoveringMonitor() {
+        const {_monitor: monitor} = this;
+        const covers = ({x, y, width, height}) =>
+            x === monitor.x && y === monitor.y &&
+            width === monitor.width && height === monitor.height;
+
+        if (!covers(Main.layoutManager.getWorkAreaForMonitor(monitor.index)))
+            return false;
+
+        const workspace = global.workspace_manager.get_active_workspace();
+        const topWindow = global.get_window_actors().findLast(actor => {
+            const window = actor.get_meta_window();
+            if (!window?.located_on_workspace(workspace) ||
+                !window.showing_on_its_workspace() ||
+                window.get_window_type() === Meta.WindowType.DESKTOP)
+                return false;
+
+            const {x, y, width, height} = window.get_buffer_rect();
+            return width > 0 && height > 0 &&
+                x < monitor.x + monitor.width && x + width > monitor.x &&
+                y < monitor.y + monitor.height && y + height > monitor.y;
+        })?.get_meta_window();
+        return !!topWindow && covers(topWindow.get_buffer_rect());
     }
 
     /**
@@ -721,12 +807,12 @@ const XDock = GObject.registerClass({
      */
     _updateVisibilityMode() {
         const {settings} = DockManager;
-        if (DockManager.settings.dockFixed || DockManager.settings.manualhide) {
+        if (settings.dockFixed || settings.manualhide) {
             this._autohideIsEnabled = false;
             this._intellihideIsEnabled = false;
         } else {
             this._autohideIsEnabled = settings.autohide;
-            this._intellihideIsEnabled = settings.intellihide;
+            this._intellihideIsEnabled = settings.hideMode === HideMode.OVERLAP;
         }
 
         if (this._autohideIsEnabled)
@@ -738,9 +824,6 @@ const XDock = GObject.registerClass({
             this._intellihide.enable();
         else
             this._intellihide.disable();
-
-        if (!this._intellihideIsEnabled)
-            this._restoreUnredirect();
 
         this._updateDashVisibility();
     }
@@ -764,9 +847,13 @@ const XDock = GObject.registerClass({
         if (Main.overview.visibleTarget)
             return;
 
+        // The menu belongs to an icon of the dock. Closing it asks again.
+        if (this._menuOpened)
+            return;
+
         const {settings} = DockManager;
 
-        if (DockManager.settings.dockFixed) {
+        if (settings.dockFixed) {
             this._animateIn(settings.animationTime, 0);
         } else if (this._intellihideIsEnabled) {
             if (!this.dash.requiresVisibility && this._intellihide.getOverlapStatus()) {
@@ -778,15 +865,13 @@ const XDock = GObject.registerClass({
                 this._ignoreHover = true;
                 this._animateIn(settings.animationTime, 0);
             }
-        } else if (this._autohideIsEnabled) {
+        } else {
             this._ignoreHover = false;
 
             if (this._box.hover || this.dash.requiresVisibility)
                 this._animateIn(settings.animationTime, 0);
             else
                 this._animateOut(settings.animationTime, 0);
-        } else {
-            this._animateOut(settings.animationTime, 0);
         }
     }
 
@@ -810,17 +895,20 @@ const XDock = GObject.registerClass({
     }
 
     _onMenuOpened() {
+        this._menuOpened = true;
         this._ignoreHover = true;
     }
 
     _onMenuClosed() {
+        this._menuOpened = false;
         this._ignoreHover = false;
         this._box.sync_hover();
         this._updateDashVisibility();
     }
 
     _hoverChanged() {
-        if (!this._ignoreHover) {
+        // A dock that goes from under the pointer loses its hover as well.
+        if (!this._ignoreHover && this._motionController) {
             // Skip if dock is not in autohide mode for instance because it is shown
             // by intellihide.
             if (this._autohideIsEnabled) {
@@ -872,7 +960,10 @@ const XDock = GObject.registerClass({
         // ease_property() applies Shell's policy to the base duration. The
         // standalone delay timer must apply that policy itself, including the
         // slow-down factor and the disabled-animations zero-delay behavior.
-        const animate = animationsEnabled() && AnimationUtils.adjustAnimationTime(fullDuration) > 0;
+        // A dock that is still transparent takes its place at once. A slide would
+        // go on after it turned opaque and flash a dock that belongs hidden.
+        const animate = this.opacity > 0 && animationsEnabled() &&
+            AnimationUtils.adjustAnimationTime(fullDuration) > 0;
         const adjustedDelay = AnimationUtils.adjustAnimationTime(delayMs);
 
         this._motionController.request({
@@ -884,19 +975,13 @@ const XDock = GObject.registerClass({
     }
 
     _startDockTransition(plan) {
-        if (plan.targetProgress === Motion.DockMotionTarget.SHOWN) {
-            if (this._intellihideIsEnabled)
-                this._disableUnredirect();
+        if (plan.targetProgress === Motion.DockMotionTarget.SHOWN)
             this.dash.iconAnimator.start();
-        } else {
+        else
             this.dash.setMagnifyVisible(false);
-        }
     }
 
     _completeDockTransition(plan) {
-        if (this._intellihideIsEnabled)
-            this._restoreUnredirect();
-
         Main.layoutManager._queueUpdateRegions();
 
         if (plan.targetProgress === Motion.DockMotionTarget.SHOWN) {
@@ -913,6 +998,9 @@ const XDock = GObject.registerClass({
     }
 
     _resetPosition() {
+        if (!this.hasMonitor)
+            return;
+
         const [oldX, oldY] = this.get_position();
         const oldSize = this._isHorizontal ? this.width : this.height;
         const wasFixed = this.has_style_class_name('fixed');
@@ -996,15 +1084,21 @@ const XDock = GObject.registerClass({
     }
 
     _updateStaticBox() {
-        if (this.dash?._magnifyInfluence > 0 || this.dash?._magnifyTimeline?.is_playing())
+        // The panel can change its height before the Shell has started up and
+        // this dock is on the stage.
+        if (!this.get_stage() || this.dash?._magnifyInfluence > 0 ||
+            this.dash?._magnifyTimeline?.is_playing())
             return;
 
         this._staticBox.init_rect(
             this.x + this._slider.x - (this._position === St.Side.RIGHT ? this._box.width : 0),
-            this.y + this._slider.y - (this._position === St.Side.BOTTOM ? this._box.height : 0),
+            this.y + this._slider.y + this._slider.panelOffset -
+                (this._position === St.Side.BOTTOM ? this._box.height : 0),
             this._box.width,
             this._box.height
         );
+        this.hasStaticBox = true;
+        DockManager.getDefault()?.emit('dock-changed');
 
         this._intellihide.updateTargetBox(this._staticBox);
         this._updateVisibleDesktop();
@@ -1042,7 +1136,8 @@ const XDock = GObject.registerClass({
     _enableExtraFeatures() {
         // Restore dash accessibility
         Main.ctrlAltTabManager.addGroup(
-            this.dash, _('Dash'), 'user-bookmarks-symbolic',
+            // Translators: the name of the dock where Ctrl+Alt+Tab lists it.
+            this.dash, __('Dock'), 'user-bookmarks-symbolic',
             {focusCallback: timestamp => this._onAccessibilityFocus(timestamp)});
     }
 
@@ -1096,6 +1191,7 @@ export class DockManager {
         this._onFailClosed = onFailClosed;
         this._overviewIntegration = null;
         this._allDocks = [];
+        this._unredirectInhibited = false;
         this._extension = extension;
         this._startupOverviewOverride = new RestorableValue(
             () => Main.sessionMode.hasOverview,
@@ -1107,6 +1203,15 @@ export class DockManager {
                 callback();
                 return GLib.SOURCE_REMOVE;
             }),
+            id => GLib.source_remove(id));
+        // What fails while monitors or the session change often works a moment
+        // later, when the Shell has finished with the change as well.
+        this._retryTask = new DeferredTask(
+            callback => GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+                DOCK_CREATION_RETRY_DELAY, () => {
+                    callback();
+                    return GLib.SOURCE_REMOVE;
+                }),
             id => GLib.source_remove(id));
 
         // Some child constructors use the static DockManager accessors. Publish
@@ -1197,9 +1302,19 @@ export class DockManager {
         // Connect relevant signals to the toggling function
         this._bindSettingsChanges();
 
+        // A window can start or stop covering a monitor when it gets another size
+        // or goes to another monitor. A drag does not report every frame here.
+        for (const [object, signal] of [
+            [global.display, 'in-fullscreen-changed'],
+            [global.display, 'workareas-changed'],
+            [global.display, 'window-entered-monitor'],
+            [global.window_manager, 'size-changed'],
+        ])
+            this._signalsHandler.add(object, signal, () => this._updateUnredirect());
+
         this._ensureLocations();
 
-        this._createDocks();
+        this._tryCreateDocks();
 
         this._overrideAppMenus();
 
@@ -1249,11 +1364,17 @@ export class DockManager {
     }
 
     get remoteModel() {
-        return this._notificationsMonitor?.dndMode ? null : this._remoteModel;
+        // Progress and quick lists stay under Do Not Disturb. What it hides are
+        // counters and urgency, and their consumers see to that themselves.
+        return this._remoteModel ?? null;
     }
 
     get badgeCounts() {
         return this._badgeCounts;
+    }
+
+    get docks() {
+        return this._allDocks;
     }
 
     get mainDock() {
@@ -1381,45 +1502,103 @@ export class DockManager {
         if (this._destroying || this._destroyed)
             return;
 
-        this._toggleTask.schedule(() => {
-            if (this._destroying || this._destroyed)
-                return;
+        // This rebuild has a retry of its own.
+        this._retryTask.cancel();
+        this._toggleTask.schedule(() => this._rebuildDocks());
+    }
 
-            const supported = runShellCapabilityGate(this._shellApi,
-                () => true,
-                report => {
-                    this._failClosedForUnsupportedShell(report);
-                    return false;
-                }, this._capabilityProbe);
-            if (!supported)
-                return;
+    _rebuildDocks(retry = true) {
+        if (this._destroying || this._destroyed)
+            return;
 
-            this._restoreDash();
-            if (this._destroying || this._destroyed)
-                return;
+        // The old docks can have failed since this rebuild was asked for.
+        this._retryTask.cancel();
 
-            this._deleteDocks();
-            if (this._destroying || this._destroyed)
-                return;
+        const supported = runShellCapabilityGate(this._shellApi,
+            () => true,
+            report => {
+                this._failClosedForUnsupportedShell(report);
+                return false;
+            }, this._capabilityProbe);
+        if (!supported)
+            return;
 
-            try {
-                this._createDocks();
-            } catch (error) {
-                if (!(error instanceof UnsupportedShellError))
-                    throw error;
+        // Whatever could not be released is logged by now. It is no reason to
+        // leave the user without a dock.
+        this._restoreDash(true);
+        if (this._destroying || this._destroyed)
+            return;
 
-                // The mutation-boundary probe can observe a session-mode
-                // replacement that raced the first probe above. At this point
-                // the previous custom docks are already gone and stock Dash is
-                // restored, so tear down the remaining manager state as well.
-                this._failClosedForUnsupportedShell(error.report);
-                return;
-            }
-            if (this._destroying || this._destroyed)
-                return;
+        this._deleteDocks();
+        if (this._destroying || this._destroyed)
+            return;
 
-            this.emit('toggled');
-        });
+        try {
+            if (!this._tryCreateDocks(retry))
+                return;
+        } catch (error) {
+            if (!(error instanceof UnsupportedShellError))
+                throw error;
+
+            // The mutation-boundary probe can observe a session-mode
+            // replacement that raced the first probe above. At this point
+            // the previous custom docks are already gone and stock Dash is
+            // restored, so tear down the remaining manager state as well.
+            this._failClosedForUnsupportedShell(error.report);
+            return;
+        }
+        if (this._destroying || this._destroyed)
+            return;
+
+        this.emit('toggled');
+    }
+
+    /**
+     * Create all docks or none. After a failure the stock dash is usable, and
+     * the docks are tried once more; after that they wait for the next change
+     * that rebuilds them.
+     *
+     * @param {boolean} retry whether to try again after a failure
+     * @returns {boolean} whether the docks are there
+     */
+    _tryCreateDocks(retry = true) {
+        this._retryCreation = retry;
+        try {
+            this._createDocks();
+            return true;
+        } catch (error) {
+            if (error instanceof UnsupportedShellError)
+                throw error;
+
+            this.dockCreationFailed(error);
+            return false;
+        }
+    }
+
+    /**
+     * Also for a dock that fails later, while it finishes its set-up.
+     *
+     * @param {Error} error what went wrong
+     */
+    dockCreationFailed(error) {
+        this._restoreDash(true);
+        // Restoring the dash drops the handler that does this after the start.
+        if (!Main.layoutManager._startingUp) {
+            this._runCleanupTasks([
+                ['startup overview state', () => this._restoreStartupOverview()],
+            ]);
+        }
+        this._deleteDocks();
+        if (this._destroying || this._destroyed)
+            return;
+
+        if (this._retryCreation) {
+            logError(error, 'XDock could not create its docks and will try again');
+            this._retryTask.schedule(() => this._rebuildDocks(false));
+        } else {
+            logError(error, 'XDock could not create its docks, ' +
+                'the stock dash stays until the monitors, the session or a setting change');
+        }
     }
 
     _mapExternalSetting(settings, key, mappedKey, mapValueFunction) {
@@ -1433,9 +1612,9 @@ export class DockManager {
         const mappedValue = () => mapValueFunction(settings.get_value(key).recursiveUnpack());
         Object.defineProperty(this.settings, camelMappedKey, {
             get: () => mappedValue() ?? dockPropertyDesc.value,
+            // Kept while the external setting decides, for when it no longer does.
             set: value => {
-                if (mappedValue())
-                    dockPropertyDesc.value = value;
+                dockPropertyDesc.value = value;
             },
         });
 
@@ -1468,6 +1647,32 @@ export class DockManager {
                     {get: () => this.settings[camelKey]});
             }
         });
+        // The three hiding keys are one choice, and this is the only place that
+        // reads them together. With all three off nothing would bring the dock
+        // back, so that is a dock that never hides, like dock-fixed. Theming,
+        // previews and the overview ask for `dockFixed`, so it answers for both.
+        const readHideMode = () => {
+            if (this.settings.get_boolean('dock-fixed'))
+                return HideMode.NEVER;
+            if (this.settings.get_boolean('intellihide'))
+                return HideMode.OVERLAP;
+            return this.settings.get_boolean('autohide') ? HideMode.ALWAYS : HideMode.NEVER;
+        };
+        let hideMode = readHideMode();
+        Object.defineProperties(this.settings, {
+            hideMode: {get: () => hideMode},
+            dockFixed: {get: () => hideMode === HideMode.NEVER, set: () => {}},
+        });
+        ['dock-fixed', 'intellihide', 'autohide'].forEach(key =>
+            this._signalsHandler.addWithLabel(Labels.SETTINGS, this.settings,
+                `changed::${key}`, () => {
+                    const {dockFixed} = this.settings;
+                    hideMode = readHideMode();
+                    if (key !== 'dock-fixed' && this.settings.dockFixed !== dockFixed)
+                        this.settings.emit('changed::dock-fixed', 'dock-fixed');
+                    this.emit('dock-changed');
+                }));
+
         Object.defineProperties(this.settings, {
             dockExtended: {get: () => this.settings.extendHeight},
         });
@@ -1511,14 +1716,14 @@ export class DockManager {
             this._settings,
             'changed::isolate-locations',
             () => this._ensureLocations(),
-        ], [
+        ], ...['changed::dock-fixed', 'changed::intellihide'].map(signal => [
             this._settings,
-            'changed::intellihide',
+            signal,
             () => {
-                if (!this._settings.intellihide)
+                if (this._settings.hideMode !== HideMode.OVERLAP)
                     this._desktopIconsUsableArea.resetMargins();
             },
-        ], [
+        ]), [
             this._settings,
             'changed::show-apps-action',
             () => {
@@ -1554,9 +1759,13 @@ export class DockManager {
         // Session-mode transitions can create a real overview after this
         // manager started against a dummy one. Capture that newly-created stock
         // Dash before constructing or publishing its replacement.
-        if (!Main.overview.isDummy)
-            this._oldDash = Main.overview.dash;
-
+        if (!Main.overview.isDummy) {
+            // The overview answers with the dash it uses now. When another dock
+            // put its own there, treating that one as the stock dash would
+            // squeeze the other dock to nothing.
+            this._oldDash = this.overviewControls.get_children().find(
+                child => child instanceof Dash.Dash) ?? Main.overview.dash;
+        }
 
         this._preferredMonitorIndex = this.settings.preferredMonitor;
         if (this._preferredMonitorIndex === -2) {
@@ -1645,14 +1854,39 @@ export class DockManager {
             dock);
         this._syncShowAppsButtonMode(dock);
 
+        dock.connect('notify::visible', () => this.dockVisibilityChanged());
+        const overlapId = dock._intellihide.connect('status-changed',
+            () => this._updateUnredirect());
+
         const id = dock.connect('destroy', () => {
             dock.disconnect(id);
+            dock._intellihide.disconnect(overlapId);
             const index = this._allDocks.indexOf(dock);
             if (index !== -1)
                 this._allDocks.splice(index, 1);
         });
+        this.dockVisibilityChanged();
 
         return dock;
+    }
+
+    dockVisibilityChanged() {
+        this._updateUnredirect();
+        this.emit('dock-changed');
+    }
+
+    // The compositor counts these requests. One owner with one reference
+    // cannot leave them unbalanced, however the docks come and go.
+    _updateUnredirect() {
+        const inhibit = this._allDocks.some(dock => dock.inhibitsUnredirection);
+        if (inhibit === this._unredirectInhibited)
+            return;
+
+        this._unredirectInhibited = inhibit;
+        if (inhibit)
+            global.compositor.disable_unredirect();
+        else
+            global.compositor.enable_unredirect();
     }
 
     _prepareMainDash() {
@@ -1663,7 +1897,7 @@ export class DockManager {
         return this._startupOverviewOverride?.restore();
     }
 
-    _deleteDocks(bestEffort = false) {
+    _deleteDocks() {
         const workspaceIsolation = this._workspaceIsolation;
         const keyboardShortcuts = this._keyboardShortcuts;
         const docks = [...this._allDocks ?? []];
@@ -1674,17 +1908,19 @@ export class DockManager {
             ['workspace isolation', () => workspaceIsolation?.destroy()],
             ['keyboard shortcuts', () => keyboardShortcuts?.destroy()],
             ['desktop icon margins', () => this._desktopIconsUsableArea?.resetMargins()],
-            ...docks.map((dock, index) => [
-                `dock ${index + 1}`,
-                () => dock.destroy(),
+            ...docks.flatMap((dock, index) => [
+                [`dock ${index + 1}`, () => dock.destroy()],
+                // Whatever went wrong, it must not stay on the screen.
+                [`dock ${index + 1} actor`, () => {
+                    if (!dock.released)
+                        Clutter.Actor.prototype.destroy.call(dock);
+                }],
             ]),
             ['docks-destroyed signal', () => this.emit('docks-destroyed')],
         ]);
 
-        if (bestEffort || errors.length === 0)
-            this._allDocks = [];
-        if (!bestEffort && errors.length)
-            throw errors[0].error;
+        this._allDocks = [];
+        this._updateUnredirect();
         return errors;
     }
 
@@ -1765,10 +2001,11 @@ export class DockManager {
         try {
             errors.push(...this._runCleanupTasks([
                 ['pending dock recreation', () => this._toggleTask?.deactivate()],
+                ['pending dock creation retry', () => this._retryTask?.deactivate()],
                 ['startup overview state', () => this._restoreStartupOverview()],
                 ['destroy signal', () => this.emit('destroy')],
                 ['overview integration', () => this._overviewIntegration?.destroy()],
-                ['dock deletion', () => this._deleteDocks(true)],
+                ['dock deletion', () => this._deleteDocks()],
                 ['recently clicked app state', () => AppIcons.resetRecentlyClickedApp()],
                 ['dominant color cache', () => AppIconIndicators.clearDominantColorCache()],
                 ['file manager client', () => this._fm1Client?.destroy()],
@@ -1794,6 +2031,8 @@ export class DockManager {
             errors.push(...this._runCleanupTasks([
                 ['pending dock recreation final cancellation', () =>
                     this._toggleTask?.cancel()],
+                ['pending dock creation retry final cancellation', () =>
+                    this._retryTask?.cancel()],
                 ['startup overview state final restoration', () =>
                     this._restoreStartupOverview()],
                 ['startup overview state deferred restoration', () => {

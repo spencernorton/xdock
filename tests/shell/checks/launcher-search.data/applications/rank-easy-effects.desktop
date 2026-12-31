@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Easy Effects
+GenericName=Audio Processor
+Keywords=equalizer;sound;
+Comment=Apply audio effects
+Exec=/usr/bin/true easy-effects
+Icon=applications-utilities-symbolic

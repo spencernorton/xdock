@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Videos
+GenericName=Media Player
+Keywords=movies;film;
+Comment=Play video files
+Exec=/usr/bin/true videos
+Icon=applications-utilities-symbolic

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Discord
+GenericName=Chat Client
+Keywords=messages;voice;
+Comment=Chat with friends
+Exec=/usr/bin/true discord
+Icon=applications-utilities-symbolic

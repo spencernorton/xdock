@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Tor Browser
+GenericName=Web Browser
+Keywords=privacy;internet;
+Comment=Browse anonymously
+Exec=/usr/bin/true tor-browser
+Icon=applications-utilities-symbolic

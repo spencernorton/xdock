@@ -1,9 +1,12 @@
 // -*- mode: js; js-indent-level: 4; indent-tabs-mode: nil -*-
 
+import {normalizeSearchText, rankApps} from './launcherSearch.js';
+
+export {normalizeSearchText};
+
 // Every match is rendered: a capped list hid apps behind a "Showing N of M"
 // line. Callers may still pass their own limit to filterCatalog().
 export const MAX_VISIBLE_RESULTS = Infinity;
-export const QUICK_ACCESS_COUNT = 6;
 
 const MIN_COLUMNS = 1;
 const MAX_COLUMNS = 6;
@@ -87,83 +90,17 @@ function clamp(value, minimum, maximum) {
 }
 
 /**
- * Normalize user-visible application metadata for accent-insensitive matching.
- *
- * @param {string|string[]} value text or text fragments to normalize
- * @returns {string} normalized, lower-case search text
- */
-export function normalizeSearchText(value) {
-    const text = Array.isArray(value) ? value.filter(Boolean).join(' ') : value ?? '';
-    return text.toLocaleLowerCase()
-        .normalize('NFKD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-}
-
-/**
- * Return matching catalog entries in their existing (favorites/name) order.
- * Filtering never enumerates Shell applications or sorts results. A limit
- * caps the returned entries; by default every match is returned.
- *
  * @param {object[]} catalog cached launcher catalog
  * @param {string} query user query
  * @param {number} limit maximum number of rendered entries
+ * @param {object} options native search groups and tie breakers
  * @returns {{items: object[], total: number, truncated: boolean}}
  */
-export function filterCatalog(catalog, query, limit = MAX_VISIBLE_RESULTS) {
-    const terms = normalizeSearchText(query).split(' ').filter(Boolean);
-    const items = [];
-    let total = 0;
-
-    for (const entry of catalog) {
-        if (!terms.every(term => entry.searchText.includes(term)))
-            continue;
-
-        total++;
-        if (items.length < limit)
-            items.push(entry);
-    }
-
-    return {
-        items,
-        total,
-        truncated: total > items.length,
-    };
-}
-
-/**
- * Fill the quick-access landing row from usage-ranked entries, then from the
- * catalog's favourites/name order. AppUsage is history, not an inventory, so a
- * lightly used account commonly supplies only one or two eligible entries.
- *
- * Both inputs may contain duplicates; the result never does. Entries already
- * resolved through the catalog retain usage order, while the top-up remains
- * subject to the catalog's visibility and parental-control filtering.
- *
- * @param {object[]} catalog complete filtered launcher catalog
- * @param {object[]} ranked usage-ranked entries already resolved through catalog
- * @param {number} limit maximum quick-access entries
- * @returns {object[]} bounded unique quick-access entries
- */
-export function fillQuickAccess(catalog, ranked, limit = QUICK_ACCESS_COUNT) {
-    const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
-    if (safeLimit === 0)
-        return [];
-
-    const result = [];
-    const seen = new Set();
-
-    for (const entry of [...ranked, ...catalog]) {
-        if (!entry?.id || seen.has(entry.id))
-            continue;
-        seen.add(entry.id);
-        result.push(entry);
-        if (result.length === safeLimit)
-            break;
-    }
-
-    return result;
+export function filterCatalog(catalog, query, limit = MAX_VISIBLE_RESULTS, options = {}) {
+    const text = normalizeSearchText(query);
+    const matches = text ? rankApps(catalog, text, options) : catalog;
+    const items = matches.slice(0, Math.max(0, limit));
+    return {items, total: matches.length, truncated: matches.length > items.length};
 }
 
 /**
@@ -296,7 +233,7 @@ export function computeGridLayout({
         ? clamp(Math.round(resizedHeight), MIN_GRID_HEIGHT,
             Math.max(MIN_GRID_HEIGHT, logicalHeight - chrome - RESIZE_VERTICAL_ALLOWANCE))
         : Math.max(MIN_GRID_HEIGHT, budget - chrome);
-    const iconSize = logicalWidth < 560 || safeTextScale >= 1.5 ? 40 : 48;
+    const iconSize = logicalWidth < 560 || safeTextScale >= 1.5 ? 40 : 60;
 
     return {
         columns,
