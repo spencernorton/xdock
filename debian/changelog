@@ -1,3 +1,21 @@
+gnome-shell-extension-xdock (3.0.0) resolute; urgency=medium
+
+  * New launcher: a home page with pinned and recent apps, search that finds
+    the app you mean first, actions, pages of Settings and sums, and a key of
+    your choice to open it.
+  * Scroll over an icon to change the volume of its app. A faint dot marks an
+    app that runs without a window, and its menu can stop it. Hold Super to
+    see the numbers on the icons.
+  * The dock stays when monitors change, tries again when it cannot be built,
+    and a GNOME update that breaks one part no longer takes the dock with it.
+  * Unmounting a disk from the dock no longer forces it.
+  * One setting decides how the dock hides. Rarely used options are gone, and
+    the others keep their values. See CHANGELOG.md for the list.
+  * Switch Ubuntu's own dock off once, when XDock first starts beside it.
+  * Recommend norvi-archive-keyring and name NorviTech as the maintainer.
+
+ -- NorviTech <apt@globalentry.systems>  Fri, 01 Jan 2027 11:56:07 -0700
+
 gnome-shell-extension-xdock (2.9.0) resolute; urgency=medium
 
   * Reuse launcher buttons when favorites change, keep keyboard selection

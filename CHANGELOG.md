@@ -2,7 +2,9 @@
 
 All notable changes to XDock are documented here.
 
-## Unreleased
+## 3.0.0 — 2027-01-01
+
+A new launcher, volume on the icons, and a smaller, sturdier dock. The number goes up by one because some options are gone; they are listed below.
 
 - As you move along the dock, each magnified icon now updates just once per frame.
 - The launcher opens on Home, with your pinned and your recent apps, and shows the name under every icon.
